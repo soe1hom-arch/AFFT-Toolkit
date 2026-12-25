@@ -80,6 +80,7 @@ fun BootScreen(
     var repackSucceeded by rememberSaveable { mutableStateOf(false) }
     var showDisableAvbConfirmation by remember { mutableStateOf(false) }
     var avbCopyRunning by remember { mutableStateOf(false) }
+    var avbInspection by rememberSaveable { mutableStateOf<String?>(null) }
     val selectedInputFile: File? = selectedInputFilePath?.let { path -> File(path) }
     val workspaceState by workspace.state.collectAsState()
     val progressMessage by afftService.progressMessage.collectAsState()
@@ -162,6 +163,7 @@ fun BootScreen(
 
     // Analisis boot image via WorkspaceCoordinator (membaca metadata header saja).
     LaunchedEffect(selectedInputFile) {
+        avbInspection = null
         if (selectedInputFile == null) {
             workspace.clearFileSelection()
             return@LaunchedEffect
@@ -348,6 +350,23 @@ fun BootScreen(
             selectedFileName = selectedFileName,
             onClick = { showSourceSelector = true },
         )
+
+        Spacer(modifier = Modifier.height(8.dp))
+        OutlinedButton(
+            onClick = {
+                selectedInputFile?.let { file ->
+                    scope.launch {
+                        val result = afftService.inspectAvb(file)
+                        if (selectedInputFilePath == file.absolutePath) avbInspection = result.message
+                    }
+                }
+            },
+            enabled = selectedInputFile != null && !isRunning,
+            modifier = Modifier.fillMaxWidth(),
+        ) { Text("Periksa metadata AVB (tanpa mengubah image)") }
+        avbInspection?.let { message ->
+            Text(message, style = MaterialTheme.typography.bodySmall)
+        }
 
         if (selectedBootType == BootImageType.VBMETA) {
             Spacer(modifier = Modifier.height(8.dp))

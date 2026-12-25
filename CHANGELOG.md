@@ -29,7 +29,15 @@
   preservation. Repack requires the matching internal workspace and manifest,
   checks the output superblock before export, and writes a diagnostic report.
   EXT4 repack requires a matching `fs_config` and resets root metadata.
-  F2FS repack and importing externally edited workspaces are not supported.
+  F2FS repack is not supported.
+- Experimental ZIP bundle export/import for a selected filesystem workspace
+  stores symlink records separately and imports into a new workspace without
+  replacing the existing one. Regular files may be edited, added, deleted or
+  renamed externally. Hard links and renaming/deleting symlink parents are
+  unsupported; metadata for changed paths must be reviewed manually.
+- Boot and filesystem screens offer read-only AVB header/footer inspection
+  for raw images. It reports unverified header fields only; it does not
+  authenticate the image, check device trust or sign.
 - Super repack displays a diagnostic warning and writes a report. It does not
   restore the source layout; optional `lpdump` output is not applied and
   `lpdump` is not bundled.
@@ -48,9 +56,9 @@
   device-specific validation. The app cannot verify the super layout, boot
   compatibility, AVB trust chain, or rollback requirements. DTBO-specific
   editing and repacking are not established by the current boot workflow.
-- ZIP workspace bundle export/import is disabled: symlink preservation and
-  protection against overwriting existing workspaces need correction and
-  testing. An earlier statement that these features were safe was incorrect.
+- Bundle sidecars are not authenticated; successful import does not prove
+  preservation of filesystem metadata or flash compatibility. Hard-link
+  workspaces are rejected. The earlier unsafe ZIP importer remains disabled.
 - The vbmeta copy is not re-signed and modifying flags can invalidate its
   signature. The app does not verify a trusted device key, AVB chain,
   rollback, device compatibility or bootloader state. An unlocked bootloader

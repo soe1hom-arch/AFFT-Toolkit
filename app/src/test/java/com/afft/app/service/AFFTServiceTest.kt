@@ -20,6 +20,7 @@ import android.app.Application
 import android.content.Context
 import android.content.pm.ApplicationInfo
 import com.afft.app.core.filesystem.FilesystemRoundTrip
+import com.afft.app.core.filesystem.FilesystemBundle
 import com.afft.app.core.filesystem.RoundTripMetadataStatus
 import com.afft.app.core.parser.TestFilesystemImageBuilder
 import com.afft.app.model.OperationResult
@@ -230,6 +231,44 @@ class AFFTServiceTest {
         File(contents, "edited.txt").writeText("edited outside")
         val image = File(tmp.root, "vendor.img").apply {
             writeBytes(TestFilesystemImageBuilder.buildErofs())
+        }
+
+        @Test
+        fun importFilesystemBundle_usesNewWorkspaceWithoutOverwritingExistingData() = runBlocking {
+            val service = newService()
+            val source = tmp.newFolder("bundle-source")
+            val contents = File(source, "contents").apply { mkdirs() }
+            File(contents, "file").writeText("edited")
+            java.nio.file.Files.createSymbolicLink(File(contents, "link").toPath(), java.nio.file.Paths.get("/system/bin"))
+            val image = ext4Image()
+            FilesystemRoundTrip.capture(
+                source, "system", image, "ext4", contents,
+                RoundTripMetadataStatus.COMPLETE, "UNAVAILABLE",
+            )
+            val marker = File(source, "marker").apply { writeText("complete") }
+            val config = File(source, "config").apply { writeText("/ 0 0 0755\nfile 0 0 0644\nlink 0 0 0777\n") }
+            val archive = File(tmp.root, "safe.zip")
+            FilesystemBundle.write(
+                contents,
+                mapOf(
+                    "manifest" to FilesystemRoundTrip.manifestFile(source, "system"),
+                    "marker" to marker,
+                    "fs_config" to config,
+                ),
+                archive,
+            )
+            val existing = File(service.getFilesystemContentsDir(), "system_imported").apply { mkdirs() }
+            File(existing, "keep").writeText("original")
+
+            val result = service.importFilesystemBundle(archive)
+
+            assertTrue(result.message, result.ok)
+            assertEquals("original", File(existing, "keep").readText())
+            val imported = File(result.outputPath)
+            assertEquals("system_imported_1", imported.name)
+            assertEquals("edited", File(imported, "file").readText())
+            assertEquals("/system/bin", java.nio.file.Files.readSymbolicLink(File(imported, "link").toPath()).toString())
+            assertEquals("system_imported_1", FilesystemRoundTrip.load(service.getFilesystemWorkspaceDir(), imported.name)?.workspaceName)
         }
         val manifest = FilesystemRoundTrip.capture(
             sourceWorkspace,

@@ -92,6 +92,7 @@ fun FilesystemScreen(
     var extractionResultMessage by rememberSaveable { mutableStateOf<String?>(null) }
     var repackResultMessage by rememberSaveable { mutableStateOf<String?>(null) }
     var workspaceBundleMessage by rememberSaveable { mutableStateOf<String?>(null) }
+    var avbInspection by rememberSaveable { mutableStateOf<String?>(null) }
 
     // Dialogs state
     var showSourceSelector by rememberSaveable { mutableStateOf(false) }
@@ -113,6 +114,7 @@ fun FilesystemScreen(
 
     // Analisis filesystem image via WorkspaceCoordinator (metadata superblock saja).
     LaunchedEffect(selectedInputFile) {
+        avbInspection = null
         if (selectedInputFile == null) {
             workspace.clearFileSelection()
             return@LaunchedEffect
@@ -150,9 +152,12 @@ fun FilesystemScreen(
         ) { uri: Uri? ->
             uri?.let {
                 scope.launch {
-                    val result = afftService.importFilesystemWorkspace(it)
+                    val result = afftService.importFilesystemBundle(it)
                     workspaceBundleMessage = result.message
-                    if (result.ok) availableDirs = afftService.listContentsDirs()
+                    if (result.ok) {
+                        availableDirs = afftService.listContentsDirs()
+                        selectedDir = File(result.outputPath).name
+                    }
                 }
             }
         }
@@ -271,6 +276,21 @@ fun FilesystemScreen(
             modifier = Modifier.fillMaxWidth(),
         )
 
+        Spacer(modifier = Modifier.height(8.dp))
+        OutlinedButton(
+            onClick = {
+                selectedInputFile?.let { file ->
+                    scope.launch {
+                        val result = afftService.inspectAvb(file)
+                        if (selectedInputFilePath == file.absolutePath) avbInspection = result.message
+                    }
+                }
+            },
+            enabled = selectedInputFile != null && !isRunning,
+            modifier = Modifier.fillMaxWidth(),
+        ) { Text("Periksa metadata AVB (tanpa mengubah image)") }
+        avbInspection?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
+
         Spacer(modifier = Modifier.height(20.dp))
 
         // ── Langkah 2: Extract ──
@@ -345,19 +365,19 @@ fun FilesystemScreen(
                 onClick = {
                     scope.launch {
                         workspaceBundleMessage =
-                            afftService.exportFilesystemWorkspace().message
+                            selectedDir?.let { afftService.exportFilesystemBundle(it).message }
                     }
                 },
-                enabled = false,
+                enabled = selectedDir != null && !isRunning,
                 modifier = Modifier.weight(1f),
             ) {
-                Text("Ekspor workspace")
+                Text("Ekspor terpilih")
             }
             OutlinedButton(
                 onClick = {
                     workspaceBundlePicker.launch(arrayOf("application/zip", "*/*"))
                 },
-                enabled = false,
+                enabled = !isRunning,
                 modifier = Modifier.weight(1f),
             ) {
                 Text("Impor workspace")
@@ -368,7 +388,9 @@ fun FilesystemScreen(
             Text(message, style = MaterialTheme.typography.bodySmall)
         }
         Text(
-            "Ekspor/impor bundle belum tersedia: perlindungan workspace dan metadata masih perlu diperbaiki dan diuji.",
+            "Eksperimental: alur bundle belum diuji pada perangkat Android. Pilih workspace di bawah sebelum ekspor. Dalam bundle, edit folder contents; " +
+                "jangan ubah folder bundle atau links. Hard link belum didukung. " +
+                "File baru, dihapus, atau diganti nama memerlukan peninjauan metadata sebelum repack.",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.error,
         )
@@ -389,7 +411,7 @@ fun FilesystemScreen(
         )
         Spacer(modifier = Modifier.height(10.dp))
         Text(
-            "Repack hanya menerima folder ekstraksi internal yang memiliki manifest. Impor kembali folder yang diedit di luar aplikasi belum didukung.",
+            "Repack hanya menerima folder internal dengan manifest. Impor bundle membuat workspace baru tanpa menimpa yang lama; metadata dan AVB tetap belum diverifikasi.",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )

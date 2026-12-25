@@ -231,6 +231,13 @@ internal val ZH_STRINGS: Map<String, String> =
         "EXT4" to "EXT4",
         "Edit teks" to "编辑文本",
         "Ekspor ke Downloads/AFFT" to "导出到 Downloads/AFFT",
+        "Ekspor terpilih" to "导出所选工作区",
+        "Impor workspace" to "导入工作区",
+        "Periksa metadata AVB (tanpa mengubah image)" to "检查 AVB 元数据（不修改镜像）",
+        "Eksperimental: alur bundle belum diuji pada perangkat Android. Pilih workspace di bawah sebelum ekspor. Dalam bundle, edit folder contents; jangan ubah folder bundle atau links. Hard link belum didukung. File baru, dihapus, atau diganti nama memerlukan peninjauan metadata sebelum repack." to
+            "实验性功能：此打包流程尚未在 Android 设备上测试。导出前请在下方选择工作区。在包内编辑 contents 目录；不要更改 bundle 或 links 目录。暂不支持硬链接。新增、删除或重命名文件后，重新打包前需要检查元数据。",
+        "Repack hanya menerima folder internal dengan manifest. Impor bundle membuat workspace baru tanpa menimpa yang lama; metadata dan AVB tetap belum diverifikasi." to
+            "重新打包仅接受带清单的内部目录。导入包会创建新工作区，不会覆盖旧工作区；元数据和 AVB 仍未经验证。",
         "Ekspor memeriksa dukungan tujuan; hasil filesystem menyertakan fs_config. " to
             "导出时会检查目标支持情况；文件系统结果包含 fs_config。",
         "Ekstrak & analisis payload.bin" to "提取并分析 payload.bin",

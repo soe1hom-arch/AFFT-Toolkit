@@ -1,5 +1,14 @@
 # Third-Party Notices
 
+## Apache Commons libraries
+
+The app uses Apache Commons Compress 1.28.0 and its runtime dependencies
+Apache Commons IO 2.20.0, Apache Commons Lang 3.18.0, and Apache Commons Codec
+1.19.0, all under the Apache License 2.0. These products include software
+developed at The Apache Software Foundation (https://www.apache.org/).
+Copyright 2002-2025 (Compress, IO, Codec) and 2001-2025 (Lang) The Apache
+Software Foundation. See `app/src/main/assets/legal/APACHE-2.0.txt`.
+
 AFFT-Toolkit (AFFT) bundles third-party binaries to
 run unpack/repack operations directly on Android devices. Each binary
 below is the work of its respective owner and is subject to its upstream

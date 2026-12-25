@@ -65,10 +65,27 @@ completeness and correct use in a repack are not verified; EROFS metadata
 remains marked unavailable for repacking. Existing workspace export requires
 complete metadata and can therefore reject an EROFS workspace.
 
-The experimental ZIP bundle export/import buttons are disabled: the current
-implementation does not safely preserve links and can overwrite an existing
-workspace. External editing and importing an edited filesystem workspace
-are not supported. Use the internal editor and retain a separate backup.
+The experimental filesystem screen can export one selected workspace as a
+ZIP bundle to `Download/AFFT` and import it into a new workspace without
+replacing the old one. Unzip the bundle, edit, add, remove or rename regular
+files under `contents/`, then ZIP the bundle's **contents** back up with
+`bundle/`, `metadata/`, `contents/`, and (when present) `links/` at the archive
+root. Do not edit `bundle/`, `metadata/manifest`, `metadata/marker`, or
+`links/`. Symlinks are stored as records in `links/`, not as normal files in
+`contents/`; deleting or renaming their parent directories is not supported.
+Workspaces containing hard links cannot be exported.
+
+The bundle checks for missing or changed symlink records and missing sidecars;
+these checks detect accidental changes but are not authentication. The bundle
+carries available sidecars, not complete filesystem metadata.
+Added, removed or renamed files may require a device-specific review and
+update of `metadata/fs_config` and SELinux contexts. AFFT does not invent these
+values. EXT4 repack rejects mismatched `fs_config`; EROFS repack remains
+diagnostic without verified metadata. ZIP and its metadata are not
+authenticated. Permissions, ownership, timestamps, capabilities, xattrs,
+hard links and flash compatibility are not proven by a successful import.
+Preserve the original workspace and firmware. This workflow still needs
+Android-device testing.
 
 Uninstalling the app deletes its private workspace. Keep a separate backup
 before uninstalling or changing installations.
@@ -105,6 +122,14 @@ repack. Boot-family repack depends on format support in the bundled
 `magiskboot`; AFFT does not verify output signatures or device compatibility.
 DTBO-specific editing and repacking are not established by this workflow.
 
+The **Inspect AVB metadata** action on the boot and filesystem screens reads
+standalone raw vbmeta headers or raw image AVB footers without modifying the
+image. It shows unverified header fields including algorithm, flags and
+rollback index. Sparse images are not supported by this check. A missing
+footer does not exclude AVB metadata stored in a separate image. The check
+does not verify a signature, partition contents, trusted device key, chained
+vbmeta, device rollback state or flash compatibility; it does not sign images.
+
 Complete preservation and verification of
 SELinux labels, xattrs, capabilities and hardlinks are not available. The
 AVB metadata is not preserved, signed or verified for the new image.
@@ -121,6 +146,11 @@ chain. An unlocked bootloader does not guarantee that an image will boot.
 Keep original images and backups, verify device-specific requirements, and
 maintain a tested recovery path. Firmware modification can cause boot failure
 or data loss. These workflows still need validation on real Android devices.
+See the [AOSP AVB documentation](https://android.googlesource.com/platform/external/avb/+/refs/heads/main/README.md)
+and [Android storage access documentation](https://developer.android.com/training/data-storage/shared/documents-files)
+for the underlying verification and storage models. A reported
+[EROFS permission failure](https://xdaforums.com/t/bootloop-due-to-permission-denied-error-with-custom-product-erofs-partition.4668823/)
+illustrates why successful repacking alone does not establish bootability.
 
 ## Getting a test build
 
@@ -162,6 +192,7 @@ AFFT Toolkit uses third-party tools and libraries, including
 [payload-dumper-go](https://github.com/ssut/payload-dumper-go/tree/a51234eaead276ff3d8b8c4c439c51c7f46a96a8),
 [AOSP liblp](https://android.googlesource.com/platform/system/core/),
 [Magisk](https://github.com/topjohnwu/Magisk),
+[Apache Commons Compress](https://commons.apache.org/proper/commons-compress/),
 [EROFS Tools](https://github.com/sekaiacg/erofs-tools/tree/4f5d6efc225cf90064a8196b1412692fb89e1e69),
 [e2fsprogs](https://github.com/tytso/e2fsprogs/tree/25ad8a431331b4d1d444a70b6079456cc612ac40),
 [XZ](https://github.com/tukaani-project/xz/tree/v5.4.6),

@@ -20,7 +20,9 @@ import android.content.Context
 import android.net.Uri
 import android.os.Environment
 import com.afft.app.core.filesystem.FilesystemRoundTrip
+import com.afft.app.core.filesystem.FilesystemBundle
 import com.afft.app.core.filesystem.RoundTripMetadataStatus
+import com.afft.app.core.parser.AvbInspector
 import com.afft.app.model.OperationResult
 import com.afft.app.util.BinaryManager
 import com.afft.app.util.ShellExecutor
@@ -54,6 +56,7 @@ import java.util.zip.GZIPInputStream
 import java.util.zip.ZipEntry
 import java.util.zip.ZipInputStream
 import java.util.zip.ZipOutputStream
+import java.util.Properties
 import java.nio.file.StandardCopyOption
 import kotlin.coroutines.coroutineContext
 
@@ -1616,7 +1619,10 @@ class AFFTService(
             val name = if (suffix == 0) baseName else "${baseName}_$suffix"
             val candidate = File(contentsDir, name)
             if (!Files.exists(getFilesystemConfigFile(name).toPath(), LinkOption.NOFOLLOW_LINKS) &&
-                !Files.exists(getFilesystemMetadataMarker(name).toPath(), LinkOption.NOFOLLOW_LINKS)
+                !Files.exists(getFilesystemMetadataMarker(name).toPath(), LinkOption.NOFOLLOW_LINKS) &&
+                !Files.exists(getFilesystemFileContextsFile(name).toPath(), LinkOption.NOFOLLOW_LINKS) &&
+                !Files.exists(getFilesystemFsOptionsFile(name).toPath(), LinkOption.NOFOLLOW_LINKS) &&
+                !Files.exists(FilesystemRoundTrip.manifestFile(getFilesystemWorkspaceDir(), name).toPath(), LinkOption.NOFOLLOW_LINKS)
             ) {
                 try {
                     Files.createDirectory(candidate.toPath())
@@ -2141,6 +2147,30 @@ class AFFTService(
         return null
     }
 
+    suspend fun inspectAvb(inputFile: File): OperationResult =
+        withContext(Dispatchers.IO) {
+            try {
+                val info = AvbInspector.inspect(inputFile)
+                val message =
+                    if (info == null) {
+                        "Tidak ditemukan header vbmeta atau footer AVB pada image raw ini. " +
+                            "Metadata AVB dapat berada di image lain; kepercayaan perangkat tidak diketahui."
+                    } else {
+                        "Lokasi: ${info.location}; versi libavb: ${info.requiredVersion}; " +
+                            "algoritma ID: ${info.algorithm}; rollback index: ${info.rollbackIndex}; " +
+                            "lokasi rollback: ${info.rollbackLocation}; flags: ${info.flags}; " +
+                            "ukuran image asli: ${info.originalImageSize ?: "tidak tersedia"}. " +
+                            "Hanya metadata belum terautentikasi. Tanda tangan, isi partisi, " +
+                            "kunci tepercaya, rantai AVB, rollback perangkat, dan kompatibilitas belum diverifikasi."
+                    }
+                OperationResult(true, "Pemeriksaan AVB", message)
+            } catch (e: IOException) {
+                failResult("Pemeriksaan AVB", e.message ?: "Image tidak dapat dibaca")
+            } catch (e: SecurityException) {
+                failResult("Pemeriksaan AVB", "Akses image ditolak: ${e.message}")
+            }
+        }
+
     suspend fun createVbmetaDisabledCopy(inputFile: File): OperationResult =
         withContext(Dispatchers.IO) {
             if (!beginOperation("Salinan vbmeta diagnostik", "Memeriksa vbmeta...")) {
@@ -2517,6 +2547,206 @@ class AFFTService(
             ?.map { it.name }
             ?.sorted()
             ?: emptyList()
+    }
+
+    suspend fun exportFilesystemBundle(name: String): OperationResult =
+        withContext(Dispatchers.IO) {
+            if (!beginOperation("Ekspor bundle filesystem", "Mengekspor bundle...")) {
+                return@withContext failResult("Ekspor bundle filesystem", "Operasi lain masih berjalan")
+            }
+            ensureForegroundRunning()
+            var staging: File? = null
+            try {
+                if (!validBundleWorkspaceName(name)) throw IOException("Nama workspace tidak valid")
+                val workspace = getFilesystemWorkspaceDir()
+                val source = File(getFilesystemContentsDir(), name)
+                val marker = getFilesystemMetadataMarker(name)
+                val manifestFile = FilesystemRoundTrip.manifestFile(workspace, name)
+                val manifest = FilesystemRoundTrip.load(workspace, name)
+                    ?: throw IOException("Manifest workspace tidak tersedia")
+                val markerText = if (marker.isFile) marker.readText().trim() else ""
+                requireBundleMetadata(name, manifest, markerText, getFilesystemConfigFile(name))
+                val metadata = mutableMapOf("manifest" to manifestFile, "marker" to marker)
+                listOf(
+                    "fs_config" to getFilesystemConfigFile(name),
+                    "file_contexts" to getFilesystemFileContextsFile(name),
+                    "fs_options" to getFilesystemFsOptionsFile(name),
+                ).forEach { (key, file) ->
+                    if (Files.exists(file.toPath(), LinkOption.NOFOLLOW_LINKS)) metadata[key] = file
+                }
+                staging = Files.createTempDirectory(getTempDir().toPath(), ".export-").toFile()
+                val archive = File(staging, "$name.afft.zip")
+                val job = coroutineContext
+                FilesystemBundle.write(source, metadata, archive) { job.ensureActive() }
+                if (!copyResultToDownload(archive.absolutePath, archive.name)) {
+                    return@withContext failResult("Ekspor bundle filesystem", "Gagal menyalin bundle ke Download/AFFT")
+                }
+                updateProgress("Bundle workspace diekspor")
+                OperationResult(
+                    true,
+                    "Ekspor bundle filesystem",
+                    "Bundle disalin ke Download/AFFT. Edit file dalam folder contents; " +
+                        "jangan ubah folder bundle atau links. Metadata baru harus ditinjau sebelum repack.",
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: IOException) {
+                failResult("Ekspor bundle filesystem", e.message ?: "Ekspor gagal")
+            } catch (e: IllegalArgumentException) {
+                failResult("Ekspor bundle filesystem", "Metadata workspace tidak valid: ${e.message}")
+            } catch (e: SecurityException) {
+                failResult("Ekspor bundle filesystem", "Akses workspace ditolak: ${e.message}")
+            } finally {
+                try {
+                    staging?.let { deleteTreeNoFollow(it) }
+                } catch (e: IOException) {
+                    addLog("[ERROR] Gagal membersihkan staging ekspor: ${e.message}")
+                } catch (e: SecurityException) {
+                    addLog("[ERROR] Akses pembersihan staging ekspor ditolak: ${e.message}")
+                } finally {
+                    ensureForegroundStopped()
+                    _isRunning.value = false
+                    flushLogs()
+                }
+            }
+        }
+
+    suspend fun importFilesystemBundle(uri: Uri): OperationResult =
+        importFilesystemBundleFrom { archive ->
+            if (!copyUriToFile(uri, archive)) throw IOException("Gagal membaca bundle yang dipilih")
+        }
+
+    internal suspend fun importFilesystemBundle(file: File): OperationResult =
+        importFilesystemBundleFrom { archive ->
+            if (!Files.isRegularFile(file.toPath(), LinkOption.NOFOLLOW_LINKS)) {
+                throw IOException("Bundle bukan file biasa")
+            }
+            Files.newInputStream(file.toPath(), LinkOption.NOFOLLOW_LINKS).use { input ->
+                archive.outputStream().use { output -> storageManager.copyStreamCancellable(input, output) }
+            }
+        }
+
+    private suspend fun importFilesystemBundleFrom(copyArchive: suspend (File) -> Unit): OperationResult =
+        withContext(Dispatchers.IO) {
+            if (!beginOperation("Impor bundle filesystem", "Mengimpor bundle...")) {
+                return@withContext failResult("Impor bundle filesystem", "Operasi lain masih berjalan")
+            }
+            ensureForegroundRunning()
+            var staging: File? = null
+            var importedDir: File? = null
+            val createdMetadata = mutableListOf<File>()
+            var published = false
+            try {
+                val workspace = getFilesystemWorkspaceDir()
+                staging = Files.createTempDirectory(workspace.toPath(), ".import-").toFile()
+                val archive = File(staging, "input.zip")
+                copyArchive(archive)
+                val extracted = File(staging, "extracted").apply {
+                    if (!mkdir()) throw IOException("Tidak dapat membuat direktori impor")
+                }
+                val job = coroutineContext
+                FilesystemBundle.extract(archive, extracted) { job.ensureActive() }
+                val metadataDir = File(extracted, "metadata")
+                val sourceManifest = File(metadataDir, "manifest")
+                val markerFile = File(metadataDir, "marker")
+                if (!sourceManifest.isFile || !markerFile.isFile) throw IOException("Manifest atau marker bundle tidak tersedia")
+                val properties = Properties().apply { sourceManifest.inputStream().use { load(it) } }
+                val sourceName = properties.getProperty("workspace") ?: throw IOException("Nama workspace tidak tersedia")
+                if (!validBundleWorkspaceName(sourceName)) throw IOException("Nama workspace bundle tidak valid")
+                val stagedManifest = FilesystemRoundTrip.manifestFile(extracted, sourceName)
+                Files.copy(sourceManifest.toPath(), stagedManifest.toPath())
+                val manifest = FilesystemRoundTrip.load(extracted, sourceName)
+                    ?: throw IOException("Manifest bundle tidak valid")
+                val markerText = markerFile.readText().trim()
+                val sourceConfig = File(metadataDir, "fs_config")
+                requireBundleMetadata(sourceName, manifest, markerText, sourceConfig)
+
+                val prefix = sourceName.take(100).trimEnd { Character.isHighSurrogate(it) }
+                importedDir = allocateFilesystemExtractionDir("${prefix}_imported")
+                val newName = importedDir.name
+                val destinationMarker = getFilesystemMetadataMarker(newName)
+                Files.write(destinationMarker.toPath(), "incomplete".toByteArray(), java.nio.file.StandardOpenOption.CREATE_NEW)
+                createdMetadata.add(destinationMarker)
+                for ((key, destination) in listOf(
+                    "fs_config" to getFilesystemConfigFile(newName),
+                    "file_contexts" to getFilesystemFileContextsFile(newName),
+                    "fs_options" to getFilesystemFsOptionsFile(newName),
+                )) {
+                    val source = File(metadataDir, key)
+                    if (source.isFile) {
+                        Files.copy(source.toPath(), destination.toPath())
+                        createdMetadata.add(destination)
+                    }
+                }
+                val destinationManifest = FilesystemRoundTrip.manifestFile(workspace, newName)
+                Files.createFile(destinationManifest.toPath())
+                createdMetadata.add(destinationManifest)
+                FilesystemRoundTrip.save(workspace, manifest.copy(workspaceName = newName))
+                val children = File(extracted, "contents").listFiles()
+                    ?: throw IOException("Isi bundle tidak dapat dibaca")
+                for (child in children) {
+                    coroutineContext.ensureActive()
+                    Files.move(child.toPath(), File(importedDir, child.name).toPath())
+                }
+                destinationMarker.writeText(markerText)
+                published = true
+                updateProgress("Bundle diimpor sebagai $newName")
+                OperationResult(
+                    true,
+                    "Impor bundle filesystem",
+                    "Diimpor sebagai $newName tanpa menimpa workspace lama. " +
+                        "File baru, dihapus, atau diganti nama memerlukan peninjauan fs_config dan SELinux. " +
+                        "Metadata bundle tidak diautentikasi; hasil bukan siap flash.",
+                    importedDir.absolutePath,
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: IOException) {
+                failResult("Impor bundle filesystem", e.message ?: "Impor gagal")
+            } catch (e: IllegalArgumentException) {
+                failResult("Impor bundle filesystem", "Manifest bundle tidak valid: ${e.message}")
+            } catch (e: SecurityException) {
+                failResult("Impor bundle filesystem", "Akses bundle ditolak: ${e.message}")
+            } finally {
+                try {
+                    if (!published) {
+                        importedDir?.let { deleteTreeNoFollow(it) }
+                        createdMetadata.forEach { Files.deleteIfExists(it.toPath()) }
+                    }
+                    staging?.let { deleteTreeNoFollow(it) }
+                } catch (e: IOException) {
+                    addLog("[ERROR] Gagal membersihkan staging impor: ${e.message}")
+                } catch (e: SecurityException) {
+                    addLog("[ERROR] Akses pembersihan staging impor ditolak: ${e.message}")
+                } finally {
+                    ensureForegroundStopped()
+                    _isRunning.value = false
+                    flushLogs()
+                }
+            }
+        }
+
+    private fun validBundleWorkspaceName(name: String): Boolean =
+        name.isNotBlank() && name.length <= 128 && name != "." && name != ".." &&
+            !name.contains('/') && !name.contains('\\') && !name.contains('\u0000')
+
+    private fun requireBundleMetadata(
+        name: String,
+        manifest: com.afft.app.core.filesystem.FilesystemRoundTripManifest,
+        marker: String,
+        config: File,
+    ) {
+        val expected = when (marker) {
+            "complete" -> RoundTripMetadataStatus.COMPLETE
+            "unavailable" -> RoundTripMetadataStatus.UNAVAILABLE
+            else -> throw IOException("Marker metadata tidak lengkap")
+        }
+        if (manifest.workspaceName != name || !manifest.canPreserveFormat() ||
+            manifest.sourceSize <= 0L || manifest.metadataStatus != expected
+        ) throw IOException("Manifest dan marker workspace tidak cocok")
+        if (marker == "complete" && (!Files.isRegularFile(config.toPath(), LinkOption.NOFOLLOW_LINKS) || config.length() == 0L)) {
+            throw IOException("fs_config wajib tersedia untuk marker complete")
+        }
     }
 
     private fun copyImportedFile(source: File, destination: File) {
