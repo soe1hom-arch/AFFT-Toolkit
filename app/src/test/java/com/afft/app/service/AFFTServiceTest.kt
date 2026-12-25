@@ -402,7 +402,8 @@ class AFFTServiceTest {
         binary.writeText(
             """
             #!/bin/sh
-            printf 'data' > "${'$'}5/file"
+            mkdir -p "${'$'}5/vendor"
+            printf 'data' > "${'$'}5/vendor/file"
             """.trimIndent(),
         )
         check(binary.setExecutable(true))
@@ -419,7 +420,7 @@ class AFFTServiceTest {
         val result = service.extractFilesystem(image)
 
         assertTrue(result.ok)
-        assertTrue(result.message.contains("metadata filesystem tidak tersedia"))
+        assertTrue(result.message.contains("metadata belum diverifikasi"))
         assertEquals("unavailable", File(service.getFilesystemConfigFile("vendor").parentFile, "vendor.required").readText())
     }
 
@@ -739,7 +740,8 @@ class AFFTServiceTest {
         extractor.writeText(
             """
             #!/bin/sh
-            printf 'data' > "${'$'}5/file"
+            mkdir -p "${'$'}5/vendor"
+            printf 'data' > "${'$'}5/vendor/file"
             """.trimIndent(),
         )
         check(extractor.setExecutable(true))
@@ -797,7 +799,7 @@ class AFFTServiceTest {
         }
         val extractor = File(tmp.root, "libs/libextract.erofs.so").apply {
             parentFile!!.mkdirs()
-            writeText("#!/bin/sh\nprintf data > \"${'$'}5/file\"\n")
+            writeText("#!/bin/sh\nmkdir -p \"${'$'}5/vendor\"\nprintf data > \"${'$'}5/vendor/file\"\n")
             check(setExecutable(true))
         }
         File(extractor.parentFile, "libmkfs.erofs.so").apply {
