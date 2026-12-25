@@ -19,10 +19,15 @@ package com.afft.app.service
 import android.app.Application
 import android.content.Context
 import android.content.pm.ApplicationInfo
+import com.afft.app.core.filesystem.FilesystemRoundTrip
+import com.afft.app.core.filesystem.RoundTripMetadataStatus
+import com.afft.app.core.parser.TestFilesystemImageBuilder
 import com.afft.app.model.OperationResult
 import java.io.File
 import java.io.FileOutputStream
 import java.util.zip.GZIPOutputStream
+import java.util.zip.ZipEntry
+import java.util.zip.ZipOutputStream
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
@@ -112,6 +117,170 @@ class AFFTServiceTest {
                 it[0x439] = 0xef.toByte()
             })
         }
+
+    @Test
+    fun roundTripManifest_persistsFormatAndCompleteness() {
+        val workspace = File(tmp.root, "filesystem").apply { mkdirs() }
+        val contents = File(workspace, "contents/system").apply { mkdirs() }
+        File(contents, "file").writeText("data")
+        val image = ext4Image()
+        val manifest =
+            FilesystemRoundTrip.capture(
+                workspaceDir = workspace,
+                workspaceName = "system",
+                sourceFile = image,
+                sourceFormat = "ext4",
+                sourceContentsDir = contents,
+                metadataStatus = RoundTripMetadataStatus.COMPLETE,
+                fileContextsStatus = "AVAILABLE",
+            )
+
+        val loaded = FilesystemRoundTrip.load(workspace, "system")
+
+        assertEquals("EXT4", manifest.sourceFormat)
+        assertEquals(RoundTripMetadataStatus.COMPLETE, manifest.metadataStatus)
+        assertEquals(manifest, loaded)
+    }
+
+    @Test
+    fun roundTripValidation_rejectsWrongFormatAndInvalidSuperblock() {
+        val workspace = File(tmp.root, "filesystem").apply { mkdirs() }
+        val contents = File(workspace, "contents/vendor").apply { mkdirs() }
+        val source = File(tmp.root, "vendor.img").apply {
+            writeBytes(TestFilesystemImageBuilder.buildErofs())
+        }
+        val manifest = FilesystemRoundTrip.capture(
+            workspace, "vendor", source, "erofs", contents,
+            RoundTripMetadataStatus.UNAVAILABLE, "UNAVAILABLE",
+        )
+        val wrongFormat = File(tmp.root, "wrong.img").apply {
+            writeBytes(TestFilesystemImageBuilder.buildExt4())
+        }
+        val invalidBlockSize = File(tmp.root, "invalid.img").apply {
+            writeBytes(TestFilesystemImageBuilder.buildErofs(blkszbits = 0))
+        }
+        assertTrue(FilesystemRoundTrip.validateOutput(source, manifest).formatMatched)
+        assertFalse(FilesystemRoundTrip.validateOutput(wrongFormat, manifest).formatMatched)
+        assertFalse(FilesystemRoundTrip.validateOutput(invalidBlockSize, manifest).formatMatched)
+    }
+
+    @Test
+    fun roundTripReport_distinguishesExtractedTreeFromOriginalMetadata() {
+        val workspace = File(tmp.root, "filesystem").apply { mkdirs() }
+        val contents = File(workspace, "contents/vendor").apply { mkdirs() }
+        val source = File(tmp.root, "vendor.img").apply {
+            writeBytes(TestFilesystemImageBuilder.buildErofs())
+        }
+        val manifest = FilesystemRoundTrip.capture(
+            workspace, "vendor", source, "erofs", contents,
+            RoundTripMetadataStatus.UNAVAILABLE, "UNAVAILABLE",
+        )
+        val validation = FilesystemRoundTrip.validateOutput(source, manifest)
+        FilesystemRoundTrip.writeReport(source, manifest, validation, listOf("fs_config mismatch"))
+        val report = File(source.path + ".roundtrip-report.txt").readText()
+
+        assertTrue(report.contains("full_metadata_preservation=NOT_VERIFIED"))
+        assertTrue(report.contains("source_hard_links=NOT_VERIFIED"))
+        assertTrue(report.contains("issue=fs_config mismatch"))
+        assertTrue(report.contains("avb_status=NOT_PRESERVED_NOT_SIGNED_NOT_VERIFIED"))
+        assertTrue(report.contains("flash_status=PROHIBITED"))
+    }
+
+    @Test
+    fun extractFilesystem_erofsKeepsImageConfigSeparateFromSidecars() = runBlocking {
+        val binary = File(tmp.root, "libs/libextract.erofs.so")
+        binary.parentFile!!.mkdirs()
+        binary.writeText(
+            """
+            #!/bin/sh
+            image="${'$'}2"
+            out="${'$'}5"
+            base="${'$'}{image##*/}"
+            base="${'$'}{base%.*}"
+            mkdir -p "${'$'}out/${'$'}base/config" "${'$'}out/config"
+            printf 'image contents' > "${'$'}out/${'$'}base/config/real"
+            printf 'config data' > "${'$'}out/config/${'$'}{base}_fs_config"
+            printf 'label data' > "${'$'}out/config/${'$'}{base}_file_contexts"
+            printf 'options' > "${'$'}out/config/${'$'}{base}_fs_options"
+            """.trimIndent(),
+        )
+        check(binary.setExecutable(true))
+        val image = File(tmp.root, "vendor.img").apply {
+            writeBytes(TestFilesystemImageBuilder.buildErofs())
+        }
+        val service = newService()
+
+        val result = service.extractFilesystem(image)
+
+        assertTrue(result.message, result.ok)
+        assertEquals("image contents", File(result.outputPath, "config/real").readText())
+        assertEquals("config data", service.getFilesystemConfigFile("vendor").readText())
+        assertEquals("label data", service.getFilesystemFileContextsFile("vendor").readText())
+        assertEquals("options", service.getFilesystemFsOptionsFile("vendor").readText())
+        assertEquals(
+            RoundTripMetadataStatus.UNAVAILABLE,
+            FilesystemRoundTrip.load(service.getFilesystemWorkspaceDir(), "vendor")?.metadataStatus,
+        )
+    }
+
+    @Test
+    fun importFilesystemWorkspace_rejectsBundleUntilImportIsSafe() = runBlocking {
+        val sourceWorkspace = File(tmp.root, "bundle-workspace").apply { mkdirs() }
+        val contents = File(sourceWorkspace, "contents/vendor").apply { mkdirs() }
+        File(contents, "edited.txt").writeText("edited outside")
+        val image = File(tmp.root, "vendor.img").apply {
+            writeBytes(TestFilesystemImageBuilder.buildErofs())
+        }
+        val manifest = FilesystemRoundTrip.capture(
+            sourceWorkspace,
+            "vendor",
+            image,
+            "erofs",
+            contents,
+            RoundTripMetadataStatus.COMPLETE,
+            "AVAILABLE",
+        )
+        val fsConfigDir = File(sourceWorkspace, "fs_config").apply { mkdirs() }
+        File(fsConfigDir, "vendor.required").writeText("complete")
+        File(fsConfigDir, "vendor.txt").writeText("/ 0 0 0755\nedited.txt 0 0 0644\n")
+
+        val bundle = File(tmp.root, "vendor.afft.zip")
+        ZipOutputStream(FileOutputStream(bundle)).use { output ->
+            listOf(
+                File(contents, "edited.txt"),
+                File(sourceWorkspace, "roundtrip/vendor.properties"),
+                File(fsConfigDir, "vendor.required"),
+                File(fsConfigDir, "vendor.txt"),
+            ).forEach { file ->
+                val relative = sourceWorkspace.toPath().relativize(file.toPath()).toString().replace(File.separatorChar, '/')
+                output.putNextEntry(ZipEntry(relative))
+                file.inputStream().use { input -> input.copyTo(output) }
+                output.closeEntry()
+            }
+        }
+
+        val result = newService().importFilesystemWorkspace(bundle)
+
+        assertFalse(result.ok)
+        assertTrue(result.message.contains("dinonaktifkan"))
+        assertFalse(File(tmp.root, "files/afft_work/filesystem/contents/vendor/edited.txt").exists())
+        assertTrue(manifest.workspaceName == "vendor")
+    }
+
+    @Test
+    fun importFilesystemWorkspace_rejectsZipSlipAndMissingManifest() = runBlocking {
+        val bundle = File(tmp.root, "unsafe.afft.zip")
+        ZipOutputStream(FileOutputStream(bundle)).use { output ->
+            output.putNextEntry(ZipEntry("../escape.txt"))
+            output.write("unsafe".toByteArray())
+            output.closeEntry()
+        }
+
+        val result = newService().importFilesystemWorkspace(bundle)
+
+        assertFalse(result.ok)
+        assertTrue(result.message.contains("dinonaktifkan"))
+    }
 
     @Test
     fun extractFilesystem_debugfsPartialExtractionIsFailureEvenWithZeroExit() = runBlocking {
@@ -378,7 +547,7 @@ class AFFTServiceTest {
     }
 
     @Test
-    fun repackFilesystem_passesSavedFsConfigToErofsMaker() = runBlocking {
+    fun repackFilesystem_doesNotConvertExtractedExt4ToErofs() = runBlocking {
         fakeDebugfs("")
         val binary = File(tmp.root, "libs/libmkfs.erofs.so")
         binary.parentFile!!.mkdirs()
@@ -403,13 +572,11 @@ class AFFTServiceTest {
         val result = service.repackFilesystem("system")
         val second = service.repackFilesystem("system")
 
-        assertTrue(result.ok)
-        assertTrue(second.ok)
-        assertTrue(result.outputPath != second.outputPath)
+        assertFalse(result.ok)
+        assertFalse(second.ok)
+        assertTrue(result.message.contains("make_ext4fs tidak tersedia"))
+        assertTrue(second.message.contains("make_ext4fs tidak tersedia"))
         assertEquals("previous image", oldOutput.readText())
-        assertTrue(result.message.contains("JANGAN FLASH"))
-        assertTrue(result.message.contains("fs_config tidak sesuai"))
-        assertTrue(result.message.contains("file_contexts tidak tersedia"))
         assertTrue(configFile.isFile)
     }
 
@@ -428,6 +595,89 @@ class AFFTServiceTest {
     }
 
     @Test
+    fun repackFilesystem_missingMetadataMarkerIsFailure() = runBlocking {
+        fakeDebugfs("")
+        val service = newService()
+        assertTrue(service.extractFilesystem(ext4Image()).ok)
+        val marker = File(service.getFilesystemConfigFile("system").parentFile, "system.required")
+        check(marker.delete())
+
+        val result = service.repackFilesystem("system")
+
+        assertFalse(result.ok)
+        assertTrue(result.message.contains("metadata UID/GID/mode"))
+    }
+
+    @Test
+    fun repackFilesystem_ext4UsesCapturedConfigAndSourceGeometry() = runBlocking {
+        fakeDebugfs("")
+        val source = File(tmp.root, "system.img").apply {
+            writeBytes(TestFilesystemImageBuilder.buildExt4())
+            java.io.RandomAccessFile(this, "rw").use { it.setLength(16_777_216L) }
+        }
+        val binary = File(tmp.root, "libs/libmake_ext4fs.so")
+        binary.writeText(
+            """
+            #!/bin/sh
+            [ "${'$'}1" = "-s" ] && [ "${'$'}2" = "-l" ] && [ "${'$'}3" = "16777216" ] || exit 2
+            [ "${'$'}4" = "-b" ] && [ "${'$'}5" = "4096" ] && [ "${'$'}6" = "-a" ] || exit 3
+            [ "${'$'}7" = "/" ] && [ "${'$'}8" = "-C" ] || exit 4
+            case "${'$'}9" in */fs_config/system.txt) ;; *) exit 5 ;; esac
+            shift 9
+            cp '${source.absolutePath}' "${'$'}1"
+            """.trimIndent(),
+        )
+        check(binary.setExecutable(true))
+        val service = newService()
+        assertTrue(service.extractFilesystem(source).ok)
+
+        val result = service.repackFilesystem("system")
+
+        assertTrue(result.ok)
+        assertTrue(result.message.contains("metadata direktori root"))
+        assertTrue(File(result.outputPath + ".roundtrip-report.txt").readText().contains("metadata direktori root"))
+    }
+
+    @Test
+    fun repackFilesystem_ext4RejectsMismatchedFsConfig() = runBlocking {
+        fakeDebugfs("")
+        val binary = File(tmp.root, "libs/libmake_ext4fs.so")
+        binary.writeText("#!/bin/sh\nexit 0\n")
+        check(binary.setExecutable(true))
+        val service = newService()
+        val extraction = service.extractFilesystem(ext4Image())
+        assertTrue(extraction.ok)
+        File(extraction.outputPath, "new-file").writeText("data")
+
+        val result = service.repackFilesystem("system")
+
+        assertFalse(result.ok)
+        assertTrue(result.message.contains("fs_config"))
+    }
+
+    @Test
+    fun repackFilesystem_ext4RejectsOutputWithWrongSize() = runBlocking {
+        fakeDebugfs("")
+        val source = File(tmp.root, "system.img").apply {
+            writeBytes(TestFilesystemImageBuilder.buildExt4())
+            java.io.RandomAccessFile(this, "rw").use { it.setLength(16_777_216L) }
+        }
+        val smaller = File(tmp.root, "smaller.img").apply {
+            writeBytes(TestFilesystemImageBuilder.buildExt4())
+        }
+        val binary = File(tmp.root, "libs/libmake_ext4fs.so")
+        binary.writeText("#!/bin/sh\nshift 9\ncp '${smaller.absolutePath}' \"${'$'}1\"\n")
+        check(binary.setExecutable(true))
+        val service = newService()
+        assertTrue(service.extractFilesystem(source).ok)
+
+        val result = service.repackFilesystem("system")
+
+        assertFalse(result.ok)
+        assertTrue(result.message.contains("Format atau ukuran output tidak cocok"))
+    }
+
+    @Test
     fun repackFilesystem_failedExtractionCannotBeRepackedViaCustomSubdirectory() = runBlocking {
         fakeDebugfs("echo 'rdump: Permission denied' >&2")
         val service = newService()
@@ -437,11 +687,23 @@ class AFFTServiceTest {
         val result = service.repackFilesystem("sub", subdirectory.absolutePath)
 
         assertFalse(result.ok)
-        assertTrue(result.message.contains("tidak lengkap"))
+        assertTrue(result.message.contains("folder hasil ekstraksi"))
     }
 
     @Test
     fun repackFilesystem_compressionFailureFallsBackWithoutCompressionFlag() = runBlocking {
+        val sourceImage = File(tmp.root, "vendor.img").apply {
+            writeBytes(TestFilesystemImageBuilder.buildErofs())
+        }
+        val extractor = File(tmp.root, "libs/libextract.erofs.so")
+        extractor.parentFile!!.mkdirs()
+        extractor.writeText(
+            """
+            #!/bin/sh
+            printf 'data' > "${'$'}5/file"
+            """.trimIndent(),
+        )
+        check(extractor.setExecutable(true))
         val binary = File(tmp.root, "libs/libmkfs.erofs.so")
         binary.parentFile!!.mkdirs()
         binary.writeText(
@@ -449,17 +711,67 @@ class AFFTServiceTest {
             #!/bin/sh
             if [ "${'$'}1" = "-z" ]; then exit 1; fi
             [ "${'$'}1" = "-C" ] && [ "${'$'}2" = "4096" ] || exit 2
-            printf 'image' > "${'$'}3"
+            cp '${sourceImage.absolutePath}' "${'$'}3"
             """.trimIndent(),
         )
         check(binary.setExecutable(true))
-        val source = File(tmp.root, "filesystem").apply { mkdirs() }
-        File(source, "file").writeText("data")
+        val service = newService()
+        assertTrue(service.extractFilesystem(sourceImage).ok)
 
-        val result = newService().repackFilesystem("system", source.absolutePath)
+        val result = service.repackFilesystem("vendor")
 
         assertTrue(result.ok)
         assertTrue(result.message.contains("uncompressed"))
+        assertTrue(File(result.outputPath + ".roundtrip-report.txt").isFile)
+    }
+
+    @Test
+    fun repackFilesystem_externalFolderCannotUseSameNamedManifest() = runBlocking {
+        fakeDebugfs("")
+        val service = newService()
+        assertTrue(service.extractFilesystem(ext4Image()).ok)
+        val external = File(tmp.root, "external-copy/system").apply { mkdirs() }
+        File(external, "file").writeText("data")
+
+        val result = service.repackFilesystem("system", external.absolutePath)
+
+        assertFalse(result.ok)
+        assertTrue(result.message.contains("metadata berdasarkan nama saja"))
+    }
+
+    @Test
+    fun listContentsDirs_onlyListsInternalNonSymlinkDirectories() = runBlocking {
+        val service = newService()
+        val contents = service.getFilesystemContentsDir()
+        File(contents, "internal").mkdirs()
+        File(service.getTempDir(), "contents/legacy").mkdirs()
+        val external = tmp.newFolder("outside")
+        java.nio.file.Files.createSymbolicLink(File(contents, "link").toPath(), external.toPath())
+
+        assertEquals(listOf("internal"), service.listContentsDirs())
+    }
+
+    @Test
+    fun repackFilesystem_invalidOutputIsNotReportedAsSuccess() = runBlocking {
+        val sourceImage = File(tmp.root, "vendor.img").apply {
+            writeBytes(TestFilesystemImageBuilder.buildErofs())
+        }
+        val extractor = File(tmp.root, "libs/libextract.erofs.so").apply {
+            parentFile!!.mkdirs()
+            writeText("#!/bin/sh\nprintf data > \"${'$'}5/file\"\n")
+            check(setExecutable(true))
+        }
+        File(extractor.parentFile, "libmkfs.erofs.so").apply {
+            writeText("#!/bin/sh\nprintf bad > \"${'$'}5\"\n")
+            check(setExecutable(true))
+        }
+        val service = newService()
+        assertTrue(service.extractFilesystem(sourceImage).ok)
+
+        val result = service.repackFilesystem("vendor")
+
+        assertFalse(result.ok)
+        assertTrue(result.message.contains("Format atau ukuran output tidak cocok"))
     }
 
     // ---------------- error handling ----------------

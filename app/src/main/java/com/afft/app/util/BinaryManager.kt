@@ -44,6 +44,7 @@ object BinaryManager {
             "debugfs",
             "extract.erofs",
             "lpunpack",
+            "lpdump",
             "lpmake",
             "magiskboot",
             "make_ext4fs",

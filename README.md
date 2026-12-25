@@ -33,9 +33,9 @@ on your Android device.
 | Tool | Purpose |
 |:--|:--|
 | **Payload** | Inspect and extract supported `payload.bin` packages. Incremental/delta payloads are not supported. |
-| **Super** | Inspect and work with supported Android dynamic partition images. |
+| **Super** | Inspect and unpack supported dynamic partition images; create experimental repacks with an estimated layout. |
 | **Filesystem** | Inspect and extract supported filesystem images, then create diagnostic repacks. |
-| **Boot** | Inspect supported boot-family images and work with an optional diagnostic vbmeta copy. |
+| **Boot** | Inspect and attempt to unpack/repack supported boot-family images with `magiskboot`; create an optional diagnostic vbmeta copy. |
 | **AFFT Manager** | Browse the internal filesystem workspace, manage files, and edit supported text files. |
 | **Workspace and logs** | Organize projects, review operation history, and follow progress and logs. |
 
@@ -59,9 +59,16 @@ Exports to `Download/AFFT` are copies. AFFT checks available space and the
 destination's ability to preserve required timestamps, POSIX permissions and
 symbolic links. Unsupported metadata or incomplete filesystem metadata stops
 the export; timestamp precision differences can also prevent a safe copy.
-The source remains in the workspace. EROFS extraction does not
-currently capture equivalent `fs_config` metadata, so a filesystem workspace
-containing such an extraction cannot be exported through this mechanism.
+The source remains in the workspace. EROFS extraction attempts to save the
+extractor's `fs_config`, `file_contexts`, and `fs_options` separately. Their
+completeness and correct use in a repack are not verified; EROFS metadata
+remains marked unavailable for repacking. Existing workspace export requires
+complete metadata and can therefore reject an EROFS workspace.
+
+The experimental ZIP bundle export/import buttons are disabled: the current
+implementation does not safely preserve links and can overwrite an existing
+workspace. External editing and importing an edited filesystem workspace
+are not supported. Use the internal editor and retain a separate backup.
 
 Uninstalling the app deletes its private workspace. Keep a separate backup
 before uninstalling or changing installations.
@@ -69,14 +76,38 @@ before uninstalling or changing installations.
 ## Repack and AVB safety
 
 > [!WARNING]
-> **Filesystem repacks and modified vbmeta copies are diagnostic outputs,
+> **Filesystem, super and boot-family repacks, and modified vbmeta copies are
 > not verified flash-ready images. Do not flash them.**
 
 Filesystem repack warns when `fs_config` does not match the folder or
-`file_contexts` is missing. Complete preservation and verification of
+`file_contexts` is missing. New extractions record a diagnostic manifest.
+Repack accepts only a top-level internal workspace folder with a same-name
+manifest; this association does not prove that the folder's contents are
+unchanged. Older extractions must be repeated. Folders moved outside the
+workspace cannot currently be reassociated with their metadata. Diagnostic
+repacks use the recorded EROFS or EXT4 format; EXT4 requires a matching
+`fs_config` and known source image size and block size. The host-tested `make_ext4fs`
+overwrites the root directory's UID, GID, mode and timestamp regardless of
+the recorded metadata. F2FS repacks are not supported. The output's
+superblock, and for EXT4 its logical size, are checked before export; a report
+is saved beside the workspace image. The recorded image size is not proof of
+device partition size. These checks do not verify the full filesystem or
+flash compatibility.
+
+The EXT4 root reset was observed with a host build of the pinned
+`make_ext4fs` source; the bundled Android binary has not been independently
+verified to behave identically.
+
+Super repack estimates the device layout and does not restore original groups,
+slots, partition attributes or metadata. The source checks for `lpdump`, but
+it is not currently bundled, and any captured output is not applied during
+repack. Boot-family repack depends on format support in the bundled
+`magiskboot`; AFFT does not verify output signatures or device compatibility.
+DTBO-specific editing and repacking are not established by this workflow.
+
+Complete preservation and verification of
 SELinux labels, xattrs, capabilities and hardlinks are not available. The
-output filesystem format can differ from the original, and AVB metadata is
-not preserved, signed or verified for the new image.
+AVB metadata is not preserved, signed or verified for the new image.
 
 For devices with an unlocked bootloader, Boot Tools can optionally create a
 separate standalone top-level vbmeta copy with verification and hashtree flags

@@ -426,6 +426,12 @@ internal val ZH_STRINGS: Map<String, String> =
         "Record" to "录制",
         "Repack Boot" to "重新打包 Boot",
         "Repack Diagnostik" to "诊断重新打包",
+        "JANGAN FLASH: metadata SELinux/xattr belum diverifikasi; AVB/vbmeta tidak dipertahankan, ditandatangani, atau diverifikasi." to
+            "切勿刷入：尚未验证 SELinux/xattr 元数据；AVB/vbmeta 未保留、签名或验证。",
+        "Repack hanya menerima folder ekstraksi di workspace internal yang memiliki manifest. Folder yang dipindahkan ke luar belum didukung. Laporan hanya memeriksa sebagian metadata dan bukan bukti siap flash." to
+            "重新打包仅支持内部工作区中带有清单的提取目录，暂不支持移至外部的目录。报告只检查部分元数据，不能证明镜像可以刷入。",
+        "Repack EXT4 memerlukan fs_config yang sesuai; metadata direktori root diatur ulang. Repack F2FS belum didukung." to
+            "重新打包 EXT4 需要匹配的 fs_config；根目录元数据会被重置。暂不支持重新打包 F2FS。",
         "Repack Filesystem" to "重新打包文件系统",
         "Report an issue" to "报告问题",
         "Reset sumber" to "重置源",

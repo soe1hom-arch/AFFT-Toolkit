@@ -395,6 +395,12 @@ fun SuperScreen(
             description = "Pilih folder sumber partisi dari mana saja, lalu repack",
         )
         Spacer(modifier = Modifier.height(10.dp))
+        Text(
+            "JANGAN FLASH: repack super memakai layout perkiraan dan tidak memulihkan layout dari lpdump. AVB/vbmeta, slot, grup partisi, dan chain of trust tidak diverifikasi.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.error,
+        )
+        Spacer(modifier = Modifier.height(8.dp))
 
         RepackSourceCard(
             selectedPath = repackSourcePath,
@@ -434,9 +440,9 @@ fun SuperScreen(
                         )
                         repackResult =
                             if (result.ok) {
-                                "Repack selesai: temp/repacked/super_repack.img"
+                                result.message
                             } else {
-                                "Repack gagal"
+                                result.message
                             }
                     }
                 }
@@ -557,9 +563,9 @@ fun SuperScreen(
                             )
                             repackResult =
                                 if (result.ok) {
-                                    "Repack selesai: temp/repacked/super_repack.img"
+                                    result.message
                                 } else {
-                                    "Repack gagal"
+                                    result.message
                                 }
                         }
                     },

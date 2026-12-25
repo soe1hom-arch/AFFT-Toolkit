@@ -19,6 +19,8 @@ package com.afft.app.service
 import android.content.Context
 import android.net.Uri
 import android.os.Environment
+import com.afft.app.core.filesystem.FilesystemRoundTrip
+import com.afft.app.core.filesystem.RoundTripMetadataStatus
 import com.afft.app.model.OperationResult
 import com.afft.app.util.BinaryManager
 import com.afft.app.util.ShellExecutor
@@ -49,11 +51,16 @@ import java.nio.file.Files
 import java.nio.file.LinkOption
 import java.nio.file.FileAlreadyExistsException
 import java.util.zip.GZIPInputStream
+import java.util.zip.ZipEntry
+import java.util.zip.ZipInputStream
+import java.util.zip.ZipOutputStream
+import java.nio.file.StandardCopyOption
 import kotlin.coroutines.coroutineContext
 
 class AFFTService(
     private val context: Context,
 ) {
+    private val filesystemBundleEnabled = false
     private val _logs = MutableStateFlow<List<String>>(emptyList())
     val logs: StateFlow<List<String>> = _logs.asStateFlow()
 
@@ -319,6 +326,12 @@ class AFFTService(
 
     fun getFilesystemConfigFile(name: String): File =
         File(File(getFilesystemWorkspaceDir(), "fs_config").apply { mkdirs() }, "$name.txt")
+
+    fun getFilesystemFileContextsFile(name: String): File =
+        File(File(getFilesystemWorkspaceDir(), "file_contexts").apply { mkdirs() }, "$name.txt")
+
+    fun getFilesystemFsOptionsFile(name: String): File =
+        File(File(getFilesystemWorkspaceDir(), "fs_options").apply { mkdirs() }, "$name.txt")
 
     private fun getFilesystemMetadataMarker(name: String): File =
         File(File(getFilesystemWorkspaceDir(), "fs_config").apply { mkdirs() }, "$name.required")
@@ -810,17 +823,41 @@ class AFFTService(
                     onOutput = { line -> addLog(line) },
                 )
 
-            // Hapus file raw sementara jika ada
-            if (actualInput != inputFile) {
-                actualInput.delete()
-                addLog("[INFO] Temporary raw super.img cleaned up")
-            }
-
             if (result.exitCode == 0) {
                 addLog("[OK] Super unpacked successfully")
+                val layout = File(getWorkDir(), "super_layout.txt")
+                if (layout.exists() && !layout.delete()) {
+                    return failResult("Unpack Super", "Tidak dapat menghapus data layout super lama")
+                }
+                val lpdump = BinaryManager.getBinaryPath(context, "lpdump")
+                if (lpdump != null) {
+                    val dumpResult =
+                        ShellExecutor.executeBinary(
+                            binaryPath = lpdump,
+                            args = listOf(actualInput.absolutePath),
+                            workingDir = getTempDir(),
+                            onOutput = { line -> layout.appendText("$line\n") },
+                        )
+                    if (dumpResult.exitCode == 0 && layout.isFile && layout.length() > 0L) {
+                        addLog("[OK] Layout super.img disimpan untuk referensi repack")
+                    } else {
+                        layout.delete()
+                        addLog("[WARN] Layout super.img tidak dapat dibaca; repack lpmake akan menjadi generasi perkiraan")
+                    }
+                } else {
+                    addLog("[WARN] lpdump tidak tersedia; device-size dan grup partition tidak dapat dipastikan")
+                }
+                // Hapus file raw sementara jika ada
+                if (actualInput != inputFile) {
+                    actualInput.delete()
+                    addLog("[INFO] Temporary raw super.img cleaned up")
+                }
                 updateProgress("Unpack super selesai!")
                 OperationResult(true, "Unpack Super", "Super unpacked to temp/img/", imgDir.absolutePath)
             } else {
+                if (actualInput != inputFile) {
+                    actualInput.delete()
+                }
                 addLog("[FAIL] lpunpack failed (exit ${result.exitCode})")
                 result.errorOutput.forEach { addLog("[ERROR] $it") }
                 failResult("Unpack Super", "lpunpack failed (exit ${result.exitCode})")
@@ -1054,10 +1091,28 @@ class AFFTService(
                 addLog("[OK] super_repack.img created: ${outputFile.length()} bytes")
                 updateProgress("Repack super selesai! (${outputFile.length()} bytes)")
                 copyResultToDownload(outputFile.absolutePath, "super_repack.img")
+                val layout = File(getWorkDir(), "super_layout.txt")
+                val layoutStatus =
+                    if (layout.isFile && layout.length() > 0L) "LAYOUT_AVAILABLE"
+                    else "LAYOUT_NOT_VERIFIED"
+                val report = File(outputFile.absolutePath + ".roundtrip-report.txt")
+                report.writeText(
+                    buildString {
+                        appendLine("AFFT Super Repack Diagnostic Report")
+                        appendLine("status=DIAGNOSTIC_ONLY")
+                        appendLine("source_device_size=${readSavedSuperDeviceSize() ?: "UNKNOWN"}")
+                        appendLine("super_layout_status=$layoutStatus")
+                        appendLine("super_layout_applied=NO")
+                        appendLine("partition_slots=NOT_VERIFIED")
+                        appendLine("partition_groups=NOT_VERIFIED")
+                        appendLine("avb_status=NOT_PRESERVED_NOT_SIGNED_NOT_VERIFIED")
+                        appendLine("flash_status=PROHIBITED")
+                    },
+                )
                 OperationResult(
                     true,
                     "Repack Super",
-                    "Repack selesai",
+                    "Repack super selesai secara diagnostik. Layout=$layoutStatus, tidak diterapkan; AVB/vbmeta tidak dipertahankan, ditandatangani, atau diverifikasi. JANGAN FLASH.",
                     outputFile.absolutePath,
                 )
             } else {
@@ -1196,47 +1251,28 @@ class AFFTService(
             val fsConfigFile = getFilesystemConfigFile(extractionName)
             val metadataMarker = getFilesystemMetadataMarker(extractionName)
             metadataMarker.writeText("incomplete")
+            FilesystemRoundTrip.capture(
+                workspaceDir = getFilesystemWorkspaceDir(),
+                workspaceName = extractionName,
+                sourceFile = workingFile,
+                sourceFormat = fsType,
+                sourceContentsDir = outDir,
+                metadataStatus = RoundTripMetadataStatus.INCOMPLETE,
+                fileContextsStatus = "UNAVAILABLE",
+            )
             addLog("[INFO] Workspace baru: ${outDir.absolutePath}")
 
             // === EROFS: fast path ===
             if (fsType == "erofs") {
                 val extractTool = BinaryManager.getBinaryPath(context, "extract.erofs")
                 if (extractTool != null) {
-                    updateProgress("Mengekstrak EROFS filesystem...")
-                    addLog("Menjalankan: extract.erofs ${workingFile.name} -> $extractionName/")
-                    val result =
-                        ShellExecutor.executeWithProgress(
-                            command =
-                                listOf(
-                                    extractTool,
-                                    "-i",
-                                    workingFile.absolutePath,
-                                    "-x",
-                                    "-o",
-                                    outDir.absolutePath,
-                                    "-f",
-                                ),
-                            workingDir = getTempDir(),
-                            onProgress = { addLog(it) },
-                        )
-                    val fileCount = if (outDir.exists()) outDir.walkTopDown().count() - 1 else 0
-                    if (result.exitCode == 0 && fileCount > 0) {
-                        metadataMarker.writeText("unavailable")
-                        addLog("[OK] EROFS filesystem terekstrak ke $extractionName/ ($fileCount item)")
-                        updateProgress("Ekstrak EROFS selesai! $fileCount item")
-                        return OperationResult(
-                            true,
-                            "Extract Filesystem",
-                            "EROFS extracted ($fileCount items); metadata filesystem tidak tersedia, jangan flash",
-                            outDir.absolutePath,
-                        )
-                    }
-                    addLog("[FAIL] extract.erofs gagal (exit ${result.exitCode}, $fileCount item diekstrak)")
-                    result.errorOutput.forEach { addLog("[ERROR] $it") }
-                    val reason =
-                        result.errorOutput.lastOrNull()?.trim()
-                            ?: "extract.erofs gagal (exit ${result.exitCode})"
-                    return failResult("Extract Filesystem", reason)
+                    return extractErofsWorkspace(
+                        tool = extractTool,
+                        workingFile = workingFile,
+                        outDir = outDir,
+                        extractionName = extractionName,
+                        metadataMarker = metadataMarker,
+                    )
                 }
                 addLog("[INFO] extract.erofs binary tidak tersedia")
                 return failResult("Extract Filesystem", "extract.erofs binary tidak tersedia")
@@ -1247,36 +1283,14 @@ class AFFTService(
                 addLog("[INFO] Tipe filesystem tidak terdeteksi, mencoba EROFS...")
                 val fallbackTool = BinaryManager.getBinaryPath(context, "extract.erofs")
                 if (fallbackTool != null) {
-                    val erofsResult =
-                        ShellExecutor.executeWithProgress(
-                            command =
-                                listOf(
-                                    fallbackTool,
-                                    "-i",
-                                    workingFile.absolutePath,
-                                    "-x",
-                                    "-o",
-                                    outDir.absolutePath,
-                                    "-f",
-                                ),
-                            workingDir = getTempDir(),
-                            onProgress = { addLog(it) },
-                        )
-                    val fallbackCount = if (outDir.exists()) outDir.walkTopDown().count() - 1 else 0
-                    if (erofsResult.exitCode == 0 && fallbackCount > 0) {
-                        metadataMarker.writeText("unavailable")
-                        addLog("[OK] EROFS filesystem terekstrak ke $extractionName/ ($fallbackCount item)")
-                        updateProgress("Ekstrak EROFS selesai! $fallbackCount item")
-                        return OperationResult(
-                            true,
-                            "Extract Filesystem",
-                            "EROFS extracted ($fallbackCount items); metadata filesystem tidak tersedia, jangan flash",
-                            outDir.absolutePath,
-                        )
-                    }
-                    if (fallbackCount > 0) {
-                        return failResult("Extract Filesystem", "Ekstraksi EROFS parsial; hasil tidak boleh digunakan")
-                    }
+                    val erofsAttempt = extractErofsWorkspace(
+                        tool = fallbackTool,
+                        workingFile = workingFile,
+                        outDir = outDir,
+                        extractionName = extractionName,
+                        metadataMarker = metadataMarker,
+                    )
+                    if (erofsAttempt.ok) return erofsAttempt
                     addLog("[INFO] extract.erofs gagal, mencoba debugfs...")
                 } else {
                     addLog("[INFO] extract.erofs tidak tersedia, langsung ke debugfs...")
@@ -1318,6 +1332,15 @@ class AFFTService(
                 fsConfigFile.isFile && fsConfigFile.length() > 0L
             ) {
                 metadataMarker.writeText("complete")
+                FilesystemRoundTrip.capture(
+                    workspaceDir = getFilesystemWorkspaceDir(),
+                    workspaceName = extractionName,
+                    sourceFile = workingFile,
+                    sourceFormat = fsType,
+                    sourceContentsDir = outDir,
+                    metadataStatus = RoundTripMetadataStatus.COMPLETE,
+                    fileContextsStatus = if (findFileContexts(outDir) != null) "AVAILABLE" else "UNAVAILABLE",
+                )
                 addLog("[OK] Filesystem terekstrak ke ${outDir.absolutePath} ($debugfsFileCount item)")
                 updateProgress("Ekstrak selesai! $debugfsFileCount item")
                 OperationResult(
@@ -1338,39 +1361,14 @@ class AFFTService(
                     addLog("[INFO] Bad magic number! File mungkin EROFS, coba extract.erofs...")
                     val erofsTool = BinaryManager.getBinaryPath(context, "extract.erofs")
                     if (erofsTool != null) {
-                        val erofsResult =
-                            ShellExecutor.executeWithProgress(
-                                command =
-                                    listOf(
-                                        erofsTool,
-                                        "-i",
-                                        workingFile.absolutePath,
-                                        "-x",
-                                        "-o",
-                                        outDir.absolutePath,
-                                        "-f",
-                                    ),
-                                workingDir = getTempDir(),
-                                onProgress = { addLog(it) },
-                            )
-                        val badMagicCount = if (outDir.exists()) outDir.walkTopDown().count() - 1 else 0
-                        if (erofsResult.exitCode == 0 && badMagicCount > 0) {
-                            if (fsConfigFile.exists() && !fsConfigFile.delete()) {
-                                return failResult("Extract Filesystem", "Tidak dapat menghapus metadata debugfs parsial")
-                            }
-                            metadataMarker.writeText("unavailable")
-                            addLog("[OK] EROFS filesystem terekstrak! ($badMagicCount item)")
-                            updateProgress("Ekstrak EROFS selesai! $badMagicCount item")
-                            return OperationResult(
-                                true,
-                                "Extract Filesystem",
-                                "EROFS extracted ($badMagicCount items); metadata filesystem tidak tersedia, jangan flash",
-                                outDir.absolutePath,
-                            )
-                        }
-                        if (badMagicCount > 0) {
-                            return failResult("Extract Filesystem", "Ekstraksi EROFS parsial; hasil tidak boleh digunakan")
-                        }
+                        val erofsAttempt = extractErofsWorkspace(
+                            tool = erofsTool,
+                            workingFile = workingFile,
+                            outDir = outDir,
+                            extractionName = extractionName,
+                            metadataMarker = metadataMarker,
+                        )
+                        if (erofsAttempt.ok) return erofsAttempt
                         addLog("[INFO] extract.erofs juga gagal")
                     }
                 }
@@ -1398,6 +1396,15 @@ class AFFTService(
                         fsConfigFile.length() > 0L
                     ) {
                         metadataMarker.writeText("complete")
+                        FilesystemRoundTrip.capture(
+                            workspaceDir = getFilesystemWorkspaceDir(),
+                            workspaceName = extractionName,
+                            sourceFile = workingFile,
+                            sourceFormat = fsType,
+                            sourceContentsDir = outDir,
+                            metadataStatus = RoundTripMetadataStatus.COMPLETE,
+                            fileContextsStatus = if (findFileContexts(outDir) != null) "AVAILABLE" else "UNAVAILABLE",
+                        )
                         addLog("[OK] Filesystem terekstrak dari file raw! ($rawFileCount item)")
                         updateProgress("Ekstrak selesai! $rawFileCount item")
                         OperationResult(
@@ -1446,6 +1453,15 @@ class AFFTService(
                             fsConfigFile.length() > 0L
                         ) {
                             metadataMarker.writeText("complete")
+                            FilesystemRoundTrip.capture(
+                                workspaceDir = getFilesystemWorkspaceDir(),
+                                workspaceName = extractionName,
+                                sourceFile = workingFile,
+                                sourceFormat = fsType,
+                                sourceContentsDir = outDir,
+                                metadataStatus = RoundTripMetadataStatus.COMPLETE,
+                                fileContextsStatus = if (findFileContexts(outDir) != null) "AVAILABLE" else "UNAVAILABLE",
+                            )
                             addLog("[OK] Ekstrak berhasil dengan rdump!")
                             OperationResult(
                                 true,
@@ -1487,6 +1503,109 @@ class AFFTService(
                 ensureForegroundStopped()
                 _isRunning.value = false
             }
+        }
+    }
+
+    private suspend fun extractErofsWorkspace(
+        tool: String,
+        workingFile: File,
+        outDir: File,
+        extractionName: String,
+        metadataMarker: File,
+    ): OperationResult {
+        updateProgress("Mengekstrak EROFS filesystem...")
+        addLog("Menjalankan: extract.erofs ${workingFile.name} -> $extractionName/")
+        val staging = Files.createTempDirectory(getFilesystemWorkspaceDir().toPath(), ".erofs-").toFile()
+        try {
+        val result =
+            ShellExecutor.executeWithProgress(
+                command = listOf(
+                    tool,
+                    "-i",
+                    workingFile.absolutePath,
+                    "-x",
+                    "-o",
+                    staging.absolutePath,
+                    "-f",
+                ),
+                workingDir = getTempDir(),
+                onProgress = { addLog(it) },
+            )
+        val extractedCount = staging.walkTopDown().count() - 1
+        if (result.exitCode != 0 || extractedCount == 0) {
+            addLog("[FAIL] extract.erofs gagal (exit ${result.exitCode}, $extractedCount item)")
+            result.errorOutput.forEach { addLog("[ERROR] $it") }
+            return failResult(
+                "Extract Filesystem",
+                result.errorOutput.lastOrNull()?.trim()
+                    ?: "extract.erofs gagal (exit ${result.exitCode})",
+            )
+        }
+
+        val base = workingFile.nameWithoutExtension
+        val contentRoot = File(staging, base)
+        if (!Files.isDirectory(contentRoot.toPath(), LinkOption.NOFOLLOW_LINKS)) {
+            return failResult("Extract Filesystem", "Root hasil EROFS tidak ditemukan; ekstraksi dibatalkan.")
+        }
+        val configDir = File(staging, "config")
+
+        val fsConfigStatus =
+            if (installErofsSidecar(File(configDir, "${base}_fs_config"), getFilesystemConfigFile(extractionName))) "AVAILABLE" else "UNAVAILABLE"
+        val fileContextsStatus =
+            if (installErofsSidecar(File(configDir, "${base}_file_contexts"), getFilesystemFileContextsFile(extractionName))) "AVAILABLE" else "UNAVAILABLE"
+        val fsOptionsStatus =
+            if (installErofsSidecar(File(configDir, "${base}_fs_options"), getFilesystemFsOptionsFile(extractionName))) "AVAILABLE" else "UNAVAILABLE"
+
+        val children = contentRoot.listFiles()
+            ?: return failResult("Extract Filesystem", "Tidak dapat membaca root hasil EROFS.")
+        for (child in children) {
+            Files.move(child.toPath(), File(outDir, child.name).toPath())
+        }
+
+        val metadataStatus = RoundTripMetadataStatus.UNAVAILABLE
+        metadataMarker.writeText(metadataStatus.name.lowercase())
+        FilesystemRoundTrip.capture(
+            workspaceDir = getFilesystemWorkspaceDir(),
+            workspaceName = extractionName,
+            sourceFile = workingFile,
+            sourceFormat = "EROFS",
+            sourceContentsDir = outDir,
+            metadataStatus = metadataStatus,
+            fileContextsStatus = fileContextsStatus,
+            fsOptionsStatus = fsOptionsStatus,
+        )
+        val finalCount = outDir.walkTopDown().count() - 1
+        addLog(
+            "[OK] EROFS extracted to $extractionName/ ($finalCount items); " +
+                "fs_config=$fsConfigStatus, file_contexts=$fileContextsStatus, fs_options=$fsOptionsStatus",
+        )
+        updateProgress("Ekstrak EROFS selesai! $finalCount item")
+        return OperationResult(
+            true,
+            "Extract Filesystem",
+            "EROFS extracted ($finalCount items); fs_config=$fsConfigStatus, " +
+                "file_contexts=$fileContextsStatus, fs_options=$fsOptionsStatus; metadata belum diverifikasi, jangan flash",
+            outDir.absolutePath,
+        )
+        } finally {
+            deleteTreeNoFollow(staging)
+        }
+    }
+
+    private fun installErofsSidecar(source: File?, destination: File): Boolean {
+        if (source == null || !source.isFile || source.length() <= 0L) return false
+        return try {
+            destination.parentFile?.mkdirs()
+            Files.copy(
+                source.toPath(),
+                destination.toPath(),
+                StandardCopyOption.REPLACE_EXISTING,
+                LinkOption.NOFOLLOW_LINKS,
+            )
+            destination.isFile && destination.length() > 0L
+        } catch (e: Exception) {
+            addLog("[WARN] Gagal menyimpan sidecar ${source.name}: ${e.message}")
+            false
         }
     }
 
@@ -1638,10 +1757,16 @@ class AFFTService(
             val relativeSource = if (sourcePath.startsWith(contentsPath)) contentsPath.relativize(sourcePath) else null
             val managedName = relativeSource?.takeIf { it.nameCount > 0 && it.toString().isNotEmpty() }?.getName(0)?.toString()
             val managedRoot = managedName != null && relativeSource?.nameCount == 1
-            val fsConfigFile = getFilesystemConfigFile(managedName ?: dirName)
-            val metadataMarker = getFilesystemMetadataMarker(managedName ?: dirName)
-            val marker = if (managedName != null && metadataMarker.isFile) metadataMarker.readText().trim() else null
-            if ((marker != null && marker != "complete" && marker != "unavailable") || (marker == "complete" &&
+            if (!managedRoot || managedName == null) {
+                return failResult(
+                    "Repack Filesystem",
+                    "Pilih folder hasil ekstraksi di workspace internal; folder lain tidak dapat dipasangkan dengan metadata berdasarkan nama saja.",
+                )
+            }
+            val fsConfigFile = getFilesystemConfigFile(managedName)
+            val metadataMarker = getFilesystemMetadataMarker(managedName)
+            val marker = if (metadataMarker.isFile) metadataMarker.readText().trim() else null
+            if ((marker != "complete" && marker != "unavailable") || (marker == "complete" &&
                 (!fsConfigFile.isFile || fsConfigFile.length() == 0L))
             ) {
                 return failResult(
@@ -1649,8 +1774,25 @@ class AFFTService(
                     "Ekstraksi atau metadata UID/GID/mode tidak lengkap; repack dibatalkan",
                 )
             }
+            val roundTripManifest =
+                FilesystemRoundTrip.load(getFilesystemWorkspaceDir(), managedName)
+                    ?: return failResult(
+                        "Repack Filesystem",
+                        "Manifest sumber tidak tersedia; ekstrak ulang image sebelum repack.",
+                    )
+            if (roundTripManifest.workspaceName != managedName || !roundTripManifest.canPreserveFormat()) {
+                return failResult(
+                    "Repack Filesystem",
+                    "Manifest atau format sumber tidak valid; repack dibatalkan.",
+                )
+            }
+            val expectedStatus =
+                if (marker == "complete") RoundTripMetadataStatus.COMPLETE else RoundTripMetadataStatus.UNAVAILABLE
+            if (roundTripManifest.metadataStatus != expectedStatus) {
+                return failResult("Repack Filesystem", "Status metadata tidak konsisten; repack dibatalkan.")
+            }
             val fsConfigPath =
-                if (managedRoot && marker == "complete" && fsConfigFile.isFile) fsConfigFile.absolutePath else null
+                if (marker == "complete" && fsConfigFile.isFile) fsConfigFile.absolutePath else null
             val metadataWarning =
                 if (fsConfigPath == null) {
                     "Metadata UID/GID/mode tidak tersedia."
@@ -1673,13 +1815,70 @@ class AFFTService(
             val runDir = Files.createTempDirectory(repackedDir.toPath(), "diagnostic-").toFile()
             val outputFile = File(runDir, "${dirName}_DIAGNOSTIC_DO_NOT_FLASH.img")
             suspend fun diagnosticResult(format: String): OperationResult {
+                val sparseInfo =
+                    if (SparseImage.isSparseImage(outputFile)) {
+                        SparseImage.validate(outputFile).also {
+                            if (!it.valid) {
+                                return failResult("Repack Filesystem", "Output sparse tidak valid; ekspor dibatalkan.")
+                            }
+                        }
+                    } else {
+                        null
+                    }
+                val validationInput =
+                    if (sparseInfo != null) {
+                        val prefix = File(runDir, "validation-prefix.tmp")
+                        if (!SparseImage.sparseToRawPrefix(outputFile, prefix, 4096L)) {
+                            return failResult("Repack Filesystem", "Output sparse tidak valid; ekspor dibatalkan.")
+                        }
+                        prefix
+                    } else {
+                        outputFile
+                    }
+                val validation =
+                    try {
+                        FilesystemRoundTrip.validateOutput(validationInput, roundTripManifest)
+                    } finally {
+                        if (validationInput != outputFile && !validationInput.delete()) {
+                            addLog("[WARN] Gagal menghapus prefix validasi sementara")
+                        }
+                    }
+                val ext4SizeMismatch =
+                    roundTripManifest.sourceFormat == "EXT4" &&
+                        (sparseInfo?.expectedRawSize ?: outputFile.length()) != roundTripManifest.sourceSize
+                val metadataWarnings =
+                    listOfNotNull(
+                        metadataWarning,
+                        if (fileContextsPath == null) "file_contexts tidak tersedia." else null,
+                        if (roundTripManifest.sourceFormat == "EXT4") {
+                            "make_ext4fs mengatur ulang metadata direktori root."
+                        } else {
+                            null
+                        },
+                        if (ext4SizeMismatch) {
+                            "Ukuran output EXT4 tidak cocok dengan image sumber."
+                        } else {
+                            null
+                        },
+                    )
+                FilesystemRoundTrip.writeReport(outputFile, roundTripManifest, validation, metadataWarnings)
+                if (!validation.formatMatched || ext4SizeMismatch) {
+                    return failResult(
+                        "Repack Filesystem",
+                        "Format atau ukuran output tidak cocok atau tidak dapat dibaca; ekspor dibatalkan. " +
+                            "Laporan: ${outputFile.absolutePath}.roundtrip-report.txt",
+                    )
+                }
                 val exported = copyResultToDownload(outputFile.absolutePath, outputFile.name)
                 val exportMessage =
                     if (exported) "Salinan diekspor ke Download/AFFT."
                     else "Ekspor gagal; image tetap tersedia di workspace."
-                val details = listOfNotNull(metadataWarning, if (fileContextsPath == null) "file_contexts tidak tersedia." else null)
-                    .joinToString(" ")
-                val message = "$format. $safetyWarning $details $exportMessage Sumber: ${outputFile.absolutePath}"
+                val validationIssues =
+                    validation.issues.joinToString(" ").takeIf { it.isNotBlank() }
+                val details =
+                    (metadataWarnings + listOfNotNull(validationIssues)).joinToString(" ")
+                val message = "$format. $safetyWarning $details $exportMessage Sumber: ${outputFile.absolutePath} " +
+                    "Laporan: ${outputFile.absolutePath}.roundtrip-report.txt"
                 addLog("[WARN] $message")
                 updateProgress("Repack diagnostik selesai - JANGAN FLASH")
                 return OperationResult(true, "Repack Filesystem", message, outputFile.absolutePath)
@@ -1687,9 +1886,11 @@ class AFFTService(
 
             updateProgress("Repacking filesystem...")
 
-            // Prioritaskan mkfs.erofs untuk Android modern (EROFS)
-            // Fallback ke make_ext4fs untuk Android lama (ext4)
-            if (mkfsErofs != null) {
+            val sourceFormat = roundTripManifest.sourceFormat
+
+            // Preserve the original filesystem format. Never silently convert
+            // EROFS/ext4/f2fs to a different format.
+            if (sourceFormat == "EROFS" && mkfsErofs != null) {
                 addLog("[INFO] Repack dengan mkfs.erofs -z lz4hc,9 -C 4096 ${outputFile.name} $dirName/")
                 var erofsOk =
                     repackErofs(
@@ -1721,44 +1922,35 @@ class AFFTService(
                         updateProgress("Repack EROFS selesai!")
                         diagnosticResult("Repack EROFS (uncompressed) selesai")
                     } else {
-                        addLog("[FAIL] mkfs.erofs lz4hc dan none gagal, fallback ke make_ext4fs...")
                         if (outputFile.exists()) outputFile.delete()
-                        if (fsConfigPath != null) {
-                            return failResult(
-                                "Repack Filesystem",
-                                "EROFS gagal; fallback ext4 tidak dapat mempertahankan metadata UID/GID/mode",
-                            )
-                        }
-                        // Fallback ke make_ext4fs
-                        if (makeExt4 != null) {
-                            val fallbackOk = repackExt4(makeExt4, outputFile, srcDir)
-                            if (fallbackOk) {
-                                diagnosticResult("Repack ext4 (fallback) selesai")
-                            } else {
-                                OperationResult(
-                                    false,
-                                    "Repack Filesystem",
-                                    "mkfs.erofs & make_ext4fs all failed",
-                                )
-                            }
-                        } else {
-                            OperationResult(
-                                false,
-                                "Repack Filesystem",
-                                "mkfs.erofs failed, make_ext4fs not available",
-                            )
-                        }
+                        return failResult(
+                            "Repack Filesystem",
+                            "mkfs.erofs gagal; fallback ke ext4 tidak diizinkan karena format sumber adalah EROFS.",
+                        )
                     }
                 }
-            } else if (makeExt4 != null) {
-                if (fsConfigPath != null) {
+            } else if (sourceFormat == "EROFS") {
+                return failResult(
+                    "Repack Filesystem",
+                    "mkfs.erofs tidak tersedia; repack format EROFS dibatalkan.",
+                )
+            } else if (sourceFormat == "EXT4" && makeExt4 != null) {
+                if (fsConfigPath == null || metadataWarning != null) {
                     return failResult(
                         "Repack Filesystem",
-                        "make_ext4fs tidak dapat menerapkan metadata fs_config yang tersimpan",
+                        "Repack EXT4 memerlukan fs_config yang sesuai dengan isi folder.",
                     )
                 }
-                addLog("Running: make_ext4fs -s ${outputFile.name} $dirName/")
-                val repackOk = repackExt4(makeExt4, outputFile, srcDir)
+                val blockSize = roundTripManifest.blockSize
+                val sourceSize = roundTripManifest.sourceSize
+                if (blockSize == null || blockSize !in listOf(1024L, 2048L, 4096L) ||
+                    sourceSize <= 0L || sourceSize % blockSize != 0L
+                ) {
+                    return failResult("Repack Filesystem", "Ukuran atau block size EXT4 sumber tidak valid.")
+                }
+                addLog("[WARN] make_ext4fs mengatur ulang metadata direktori root; hasil hanya untuk diagnostik.")
+                val repackOk =
+                    repackExt4(makeExt4, outputFile, srcDir, fsConfigPath, fileContextsPath, sourceSize, blockSize)
                 if (repackOk) {
                     addLog("[OK] Repacked ext4: ${outputFile.name} (${outputFile.length()} bytes)")
                     updateProgress("Repack ext4 selesai! (${outputFile.length()} bytes)")
@@ -1771,6 +1963,16 @@ class AFFTService(
                         "make_ext4fs failed, mkfs.erofs not available",
                     )
                 }
+            } else if (sourceFormat == "EXT4") {
+                return failResult(
+                    "Repack Filesystem",
+                    "make_ext4fs tidak tersedia; repack format EXT4 dibatalkan.",
+                )
+            } else if (sourceFormat == "F2FS") {
+                return failResult(
+                    "Repack Filesystem",
+                    "Repack F2FS belum didukung dan tidak akan mengubah format menjadi format lain.",
+                )
             } else {
                 addLog("[FAIL] Tidak ada binary repack (make_ext4fs, mkfs.erofs)")
                 OperationResult(
@@ -1872,32 +2074,30 @@ class AFFTService(
         return false
     }
 
-    /**
-     * Helper untuk menjalankan make_ext4fs dengan parameter yang benar.
-     * Digunakan sebagai fallback ketika mkfs.erofs tidak tersedia.
-     */
     private suspend fun repackExt4(
         makeExt4: String,
         outputFile: File,
         srcDir: File,
+        fsConfigPath: String,
+        fileContextsPath: String?,
+        sourceSize: Long,
+        blockSize: Long,
     ): Boolean {
         if (outputFile.exists()) outputFile.delete()
 
-        val sizeBytes = storageManager.calculateDirSize(srcDir)
-        val partitionSize = ((sizeBytes * 1.25).toLong() + 4095) / 4096 * 4096
-        addLog("[INFO] Menjalankan make_ext4fs -s -l $partitionSize ${outputFile.name} ${srcDir.name}/")
+        val args =
+            mutableListOf(
+                "-s", "-l", sourceSize.toString(), "-b", blockSize.toString(),
+                "-a", "/", "-C", fsConfigPath,
+            )
+        if (fileContextsPath != null) args.addAll(listOf("-S", fileContextsPath))
+        args.addAll(listOf(outputFile.absolutePath, srcDir.absolutePath))
+        addLog("[INFO] Menjalankan make_ext4fs untuk output EXT4 diagnostik")
 
         val result =
             ShellExecutor.executeBinary(
                 binaryPath = makeExt4,
-                args =
-                    listOf(
-                        "-s",
-                        "-l",
-                        partitionSize.toString(),
-                        outputFile.absolutePath,
-                        srcDir.absolutePath,
-                    ),
+                args = args,
                 workingDir = getTempDir(),
                 onOutput = { line -> addLog(line) },
             )
@@ -1917,6 +2117,12 @@ class AFFTService(
      * saat me-repack dan mem-flash ke perangkat.
      */
     private fun findFileContexts(srcDir: File): String? {
+        val managedName = srcDir.name
+        val managedFile = getFilesystemFileContextsFile(managedName)
+        if (managedFile.isFile && managedFile.length() > 0L) {
+            addLog("[INFO] Ditemukan file_contexts workspace: ${managedFile.absolutePath}")
+            return managedFile.absolutePath
+        }
         val candidates =
             listOf(
                 File(srcDir, "file_contexts"),
@@ -2306,22 +2512,229 @@ class AFFTService(
     }
 
     suspend fun listContentsDirs(): List<String> {
-        val dirs =
-            listOf(
-                getFilesystemContentsDir(),
-                File(getTempDir(), "contents"),
-            )
-        return dirs
-            .flatMap { contentsDir ->
-                contentsDir
-                    .listFiles()
-                    ?.filter { it.isDirectory }
-                    ?.map { it.name }
-                    ?: emptyList()
-            }
-            .distinct()
-            .sorted()
+        return getFilesystemContentsDir().listFiles()
+            ?.filter { Files.isDirectory(it.toPath(), LinkOption.NOFOLLOW_LINKS) }
+            ?.map { it.name }
+            ?.sorted()
+            ?: emptyList()
     }
+
+    private fun copyImportedFile(source: File, destination: File) {
+        destination.parentFile?.mkdirs()
+        if (Files.isSymbolicLink(source.toPath())) {
+            Files.createSymbolicLink(destination.toPath(), Files.readSymbolicLink(source.toPath()))
+        } else {
+            Files.copy(
+                source.toPath(),
+                destination.toPath(),
+                StandardCopyOption.REPLACE_EXISTING,
+                LinkOption.NOFOLLOW_LINKS,
+            )
+        }
+    }
+
+    private fun copyImportedTree(source: File, destination: File) {
+        if (Files.isSymbolicLink(source.toPath())) {
+            destination.parentFile?.mkdirs()
+            Files.createSymbolicLink(destination.toPath(), Files.readSymbolicLink(source.toPath()))
+            return
+        }
+        if (source.isDirectory) {
+            destination.mkdirs()
+            source.listFiles()?.forEach { child ->
+                copyImportedTree(child, File(destination, child.name))
+            }
+        } else if (source.isFile) {
+            copyImportedFile(source, destination)
+        }
+    }
+
+    suspend fun exportFilesystemWorkspace(): OperationResult =
+        withContext(Dispatchers.IO) {
+            if (!filesystemBundleEnabled) {
+                return@withContext failResult(
+                    "Export Filesystem Workspace",
+                    "Bundle workspace dinonaktifkan: penyimpanan symlink dan metadata belum diverifikasi.",
+                )
+            }
+            ensureDirs()
+            val workspace = getFilesystemWorkspaceDir()
+            if (!workspace.isDirectory || workspace.listFiles().isNullOrEmpty()) {
+                return@withContext failResult(
+                    "Export Filesystem Workspace",
+                    "Tidak ada workspace filesystem untuk diekspor.",
+                )
+            }
+            try {
+                val zip = File(getTempDir(), "filesystem-workspace-${System.currentTimeMillis()}.afft.zip")
+                ZipOutputStream(FileOutputStream(zip)).use { output ->
+                    Files.walk(workspace.toPath()).use { paths ->
+                        paths.forEach { path ->
+                            if (path == workspace.toPath()) return@forEach
+                            val relative = workspace.toPath().relativize(path).toString().replace(File.separatorChar, '/')
+                            if (Files.isSymbolicLink(path)) {
+                                val entry = ZipEntry(relative).apply { comment = "AFFT_SYMLINK" }
+                                output.putNextEntry(entry)
+                                output.write(java.nio.file.Files.readSymbolicLink(path).toString().toByteArray(Charsets.UTF_8))
+                                output.closeEntry()
+                            } else if (Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS)) {
+                                val entry = ZipEntry(relative)
+                                output.putNextEntry(entry)
+                                Files.newInputStream(path, LinkOption.NOFOLLOW_LINKS).use { input -> input.copyTo(output) }
+                                output.closeEntry()
+                            } else if (Files.isDirectory(path, LinkOption.NOFOLLOW_LINKS)) {
+                                output.putNextEntry(ZipEntry("$relative/"))
+                                output.closeEntry()
+                            }
+                        }
+                    }
+                }
+                val exported = copyResultToDownload(zip.absolutePath, zip.name)
+                OperationResult(
+                    exported,
+                    "Export Filesystem Workspace",
+                    if (exported) "Workspace lengkap diekspor bersama manifest dan metadata sidecar."
+                    else "Gagal mengekspor workspace.",
+                    zip.absolutePath,
+                )
+            } catch (e: Exception) {
+                failResult("Export Filesystem Workspace", "Gagal membuat bundle: ${e.message}")
+            }
+        }
+
+    suspend fun exportFilesystemWorkspace(workspaceName: String): OperationResult =
+        exportFilesystemWorkspace()
+
+    suspend fun importFilesystemWorkspace(uri: Uri): OperationResult {
+        if (!filesystemBundleEnabled) {
+            return failResult(
+                "Import Filesystem Workspace",
+                "Impor bundle dinonaktifkan: perlindungan workspace dan metadata belum diverifikasi.",
+            )
+        }
+        ensureDirs()
+        val zip = File.createTempFile("afft-import-", ".afft.zip", getTempDir())
+        return try {
+            if (!copyUriToFile(uri, zip)) {
+                failResult("Import Filesystem Workspace", "Gagal menyalin bundle.")
+            } else {
+                importFilesystemWorkspace(zip)
+            }
+        } finally {
+            if (!zip.delete()) addLog("[WARN] Gagal menghapus bundle impor sementara")
+        }
+    }
+
+    suspend fun importFilesystemWorkspace(bundle: File): OperationResult =
+        withContext(Dispatchers.IO) {
+            if (!filesystemBundleEnabled) {
+                return@withContext failResult(
+                    "Import Filesystem Workspace",
+                    "Impor bundle dinonaktifkan: perlindungan workspace dan metadata belum diverifikasi.",
+                )
+            }
+            ensureDirs()
+            if (!bundle.isFile || bundle.length() <= 0L) {
+                return@withContext failResult("Import Filesystem Workspace", "Bundle tidak valid.")
+            }
+            val staging = Files.createTempDirectory(getTempDir().toPath(), "afft-import-").toFile()
+            try {
+                var totalBytes = 0L
+                ZipInputStream(bundle.inputStream().buffered()).use { input ->
+                    while (true) {
+                        val entry = input.nextEntry ?: break
+                        val safeName = entry.name.replace('\\', '/').trim('/')
+                        if (safeName.isBlank() || safeName.startsWith("../") ||
+                            safeName.split('/').any { it == ".." }
+                        ) {
+                            throw IOException("Bundle memiliki path tidak aman: ${entry.name}")
+                        }
+                        val target = staging.resolve(safeName)
+                        val targetPath = target.canonicalFile.toPath()
+                        if (!targetPath.startsWith(staging.canonicalFile.toPath())) {
+                            throw IOException("Bundle melanggar batas workspace.")
+                        }
+                        if (entry.isDirectory) {
+                            target.mkdirs()
+                        } else {
+                            target.parentFile?.mkdirs()
+                            val sizeLimit = 1L * 1024 * 1024 * 1024
+                            if (entry.size > sizeLimit) throw IOException("File dalam bundle terlalu besar.")
+                            if (entry.comment == "AFFT_SYMLINK") {
+                                val targetText = input.readBytes().decodeToString()
+                                if (targetText.isBlank() || targetText.contains("..")) {
+                                    throw IOException("Symlink dalam bundle tidak aman.")
+                                }
+                                Files.createSymbolicLink(target.toPath(), java.nio.file.Paths.get(targetText))
+                            } else {
+                                target.outputStream().buffered().use { output ->
+                                    val buffer = ByteArray(64 * 1024)
+                                    while (true) {
+                                        val count = input.read(buffer)
+                                        if (count < 0) break
+                                        totalBytes += count
+                                        if (totalBytes > 20L * 1024 * 1024 * 1024) {
+                                            throw IOException("Ukuran bundle tidak aman.")
+                                        }
+                                        output.write(buffer, 0, count)
+                                    }
+                                }
+                            }
+                        }
+                        input.closeEntry()
+                    }
+                }
+
+                val workspace = getFilesystemWorkspaceDir()
+                val contents = File(staging, "contents")
+                val roundTrip = File(staging, "roundtrip")
+                if (!contents.isDirectory || !roundTrip.isDirectory) {
+                    throw IOException("Bundle bukan workspace filesystem AFFT yang lengkap.")
+                }
+                val importedNames = contents.listFiles()
+                    ?.filter { it.isDirectory && !Files.isSymbolicLink(it.toPath()) }
+                    ?.map { it.name } ?: emptyList()
+                if (importedNames.isEmpty()) throw IOException("Bundle tidak memuat workspace filesystem.")
+
+                importedNames.forEach { name ->
+                    val manifest = FilesystemRoundTrip.load(staging, name)
+                    val marker = File(staging, "fs_config/$name.required")
+                    val config = File(staging, "fs_config/$name.txt")
+                    if (manifest == null || marker.isFile.not() ||
+                        marker.readText().trim().let { it != "complete" && it != "unavailable" } ||
+                        (marker.readText().trim() == "complete" &&
+                            (!config.isFile || config.length() <= 0L))
+                    ) {
+                        throw IOException("Manifest atau metadata workspace '$name' tidak lengkap.")
+                    }
+
+                    val destinationContents = File(workspace, "contents/$name")
+                    val destinationManifest = File(workspace, "roundtrip")
+                    val destinationFsConfig = File(workspace, "fs_config")
+                    deleteTreeNoFollow(destinationContents)
+                    copyImportedTree(File(staging, "contents/$name"), destinationContents)
+                    copyImportedFile(marker, File(destinationFsConfig, marker.name))
+                    if (config.isFile) copyImportedFile(config, File(destinationFsConfig, config.name))
+                    val fileContexts = File(staging, "file_contexts/$name.txt")
+                    if (fileContexts.isFile) copyImportedFile(fileContexts, File(File(workspace, "file_contexts").apply { mkdirs() }, fileContexts.name))
+                    val fsOptions = File(staging, "fs_options/$name.txt")
+                    if (fsOptions.isFile) copyImportedFile(fsOptions, File(File(workspace, "fs_options").apply { mkdirs() }, fsOptions.name))
+                    val manifestFile = File(staging, "roundtrip/$name.properties")
+                    if (!manifestFile.isFile) throw IOException("Manifest '$name' tidak ditemukan.")
+                    copyImportedFile(manifestFile, File(destinationManifest.apply { mkdirs() }, manifestFile.name))
+                }
+                OperationResult(
+                    true,
+                    "Import Filesystem Workspace",
+                    "Bundle workspace berhasil diimpor: ${importedNames.joinToString()}",
+                    workspace.absolutePath,
+                )
+            } catch (e: Exception) {
+                failResult("Import Filesystem Workspace", "Bundle ditolak: ${e.message}")
+            } finally {
+                deleteTreeNoFollow(staging)
+            }
+        }
 
     suspend fun exportSelectedToDownloads(selectedFolders: List<String>): OperationResult {
         return withContext(Dispatchers.IO) {

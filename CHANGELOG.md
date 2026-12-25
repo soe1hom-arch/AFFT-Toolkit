@@ -18,9 +18,21 @@
 - Filesystem exports are copies and reject incomplete metadata or unsupported
   destination capabilities; EROFS workspace export is blocked when its
   `fs_config` metadata is unavailable.
+- EROFS extraction attempts to separate the filesystem root from the
+  extractor's configuration sidecars. Metadata completeness and repack use
+  are not verified; the extracted workspace remains diagnostic.
 - Filesystem repack creates uniquely named diagnostic images, warns about
   missing or mismatched metadata, and retains the workspace output if export
   fails.
+- Round-trip manifests record source format, UID/GID/mode capture status and
+  counts observed in the extracted tree, not proof of original metadata
+  preservation. Repack requires the matching internal workspace and manifest,
+  checks the output superblock before export, and writes a diagnostic report.
+  EXT4 repack requires a matching `fs_config` and resets root metadata.
+  F2FS repack and importing externally edited workspaces are not supported.
+- Super repack displays a diagnostic warning and writes a report. It does not
+  restore the source layout; optional `lpdump` output is not applied and
+  `lpdump` is not bundled.
 - An opt-in tool makes a separate standalone top-level vbmeta copy with AVB
   verification and hashtree flags disabled. The original is retained; no
   image is flashed. Signed input is checked against its embedded key only.
@@ -30,7 +42,15 @@
 ### Not yet complete / warnings
 - **Do not flash diagnostic filesystem or vbmeta images.** Complete SELinux,
   xattr, capabilities and hardlink preservation and verification are not
-  available. Filesystem repack may change the filesystem format.
+  available. Matching the recorded filesystem format does not establish
+  flash compatibility.
+- Do not flash super or boot-family repacks without independent,
+  device-specific validation. The app cannot verify the super layout, boot
+  compatibility, AVB trust chain, or rollback requirements. DTBO-specific
+  editing and repacking are not established by the current boot workflow.
+- ZIP workspace bundle export/import is disabled: symlink preservation and
+  protection against overwriting existing workspaces need correction and
+  testing. An earlier statement that these features were safe was incorrect.
 - The vbmeta copy is not re-signed and modifying flags can invalidate its
   signature. The app does not verify a trusted device key, AVB chain,
   rollback, device compatibility or bootloader state. An unlocked bootloader
@@ -38,6 +58,8 @@
   boot failure or data loss.
 - Workspace editing, native tools and these firmware workflows still require
   validation on actual Android devices. Back up data and keep a recovery path.
+- The current source changes have not been built or tested on Android; local
+  Gradle testing was blocked by the unavailable Android Gradle plugin/SDK.
 - In v2.3.0, deleting a folder containing a symbolic link may affect files at
   the target. This does not mean that all files are automatically deleted.
 

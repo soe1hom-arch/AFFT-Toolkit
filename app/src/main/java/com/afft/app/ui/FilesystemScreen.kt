@@ -16,12 +16,10 @@
 
 package com.afft.app.ui
 import com.afft.app.ui.i18n.Text
-import com.afft.app.ui.i18n.tr
 import com.afft.app.ui.theme.LocalFontFamily
 import com.afft.app.ui.theme.LocalIconTint
 
 import android.net.Uri
-import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.*
@@ -45,8 +43,6 @@ import com.afft.app.ui.components.FilePickerCard
 import com.afft.app.ui.components.FileSourceSelectorDialog
 import com.afft.app.ui.components.LiveStatusCard
 import com.afft.app.ui.components.ProcessingOverlay
-import com.afft.app.ui.components.QuickLocation
-import com.afft.app.ui.components.RepackSourceCard
 import com.afft.app.ui.components.ScreenHeader
 import com.afft.app.ui.components.StepSectionTitle
 import com.afft.app.ui.components.WorkspaceFileBrowserDialog
@@ -56,7 +52,6 @@ import com.afft.app.ui.components.dashboard.StatusType
 import com.afft.app.ui.components.dashboard.emptyFirmwareMetadata
 import com.afft.app.ui.components.rememberDoneMessage
 import com.afft.app.util.formatFileSize
-import com.afft.app.util.safTreeToFile
 import com.afft.app.util.stringListSaver
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.CoroutineScope
@@ -94,11 +89,9 @@ fun FilesystemScreen(
     var availableDirs by rememberSaveable(stateSaver = stringListSaver) { mutableStateOf<List<String>>(emptyList()) }
     var selectedDir by rememberSaveable { mutableStateOf<String?>(null) }
     var expanded by rememberSaveable { mutableStateOf(false) }
-    var repackSourcePath by rememberSaveable { mutableStateOf<String?>(null) }
     var extractionResultMessage by rememberSaveable { mutableStateOf<String?>(null) }
     var repackResultMessage by rememberSaveable { mutableStateOf<String?>(null) }
-    var showRepackSourceBrowser by rememberSaveable { mutableStateOf(false) }
-    var repackBrowseDir by remember { mutableStateOf(afftService.getFilesystemContentsDir()) }
+    var workspaceBundleMessage by rememberSaveable { mutableStateOf<String?>(null) }
 
     // Dialogs state
     var showSourceSelector by rememberSaveable { mutableStateOf(false) }
@@ -151,29 +144,22 @@ fun FilesystemScreen(
             }
         }
 
-    LaunchedEffect(Unit) {
-        availableDirs = afftService.listContentsDirs()
-    }
-
-    // Sistem folder picker (SAF) untuk sumber repack dari folder bebas
-    val folderPicker =
+    val workspaceBundlePicker =
         rememberLauncherForActivityResult(
-            contract = ActivityResultContracts.OpenDocumentTree(),
+            contract = ActivityResultContracts.OpenDocument(),
         ) { uri: Uri? ->
             uri?.let {
-                val folder = safTreeToFile(context, it)
-                if (folder != null) {
-                    repackSourcePath = folder.absolutePath
-                    selectedDir = folder.name
-                } else {
-                    Toast.makeText(
-                        context,
-                        tr("Folder tidak didukung — gunakan folder di penyimpanan internal atau Browser Folder"),
-                        Toast.LENGTH_LONG,
-                    ).show()
+                scope.launch {
+                    val result = afftService.importFilesystemWorkspace(it)
+                    workspaceBundleMessage = result.message
+                    if (result.ok) availableDirs = afftService.listContentsDirs()
                 }
             }
         }
+
+    LaunchedEffect(Unit) {
+        availableDirs = afftService.listContentsDirs()
+    }
 
     // ── Source Selector Dialog ──
     if (showSourceSelector) {
@@ -190,31 +176,6 @@ fun FilesystemScreen(
             },
             onDismiss = { showSourceSelector = false },
             targetLabel = "filesystem .img",
-        )
-    }
-
-    // ── Repack Source Browser Dialog ──
-    if (showRepackSourceBrowser) {
-        WorkspaceFileBrowserDialog(
-            title = "Pilih folder sumber filesystem",
-            currentDir = repackBrowseDir,
-            onNavigate = { dir -> repackBrowseDir = dir },
-            onFileSelected = { file ->
-                repackSourcePath = file.parentFile?.absolutePath ?: file.absolutePath
-                selectedDir = repackSourcePath?.let { File(it).name }
-                showRepackSourceBrowser = false
-            },
-            onDismiss = { showRepackSourceBrowser = false },
-            selectFolderMode = true,
-            onFolderSelected = { folder ->
-                repackSourcePath = folder.absolutePath
-                selectedDir = folder.name
-                showRepackSourceBrowser = false
-            },
-            quickLocations =
-                listOf(
-                    QuickLocation("Filesystem hasil ekstraksi", R.drawable.ic_folder, afftService.getFilesystemContentsDir()),
-                ),
         )
     }
 
@@ -375,6 +336,43 @@ fun FilesystemScreen(
             Text(message, style = MaterialTheme.typography.bodySmall)
         }
 
+        Spacer(modifier = Modifier.height(10.dp))
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            OutlinedButton(
+                onClick = {
+                    scope.launch {
+                        workspaceBundleMessage =
+                            afftService.exportFilesystemWorkspace().message
+                    }
+                },
+                enabled = false,
+                modifier = Modifier.weight(1f),
+            ) {
+                Text("Ekspor workspace")
+            }
+            OutlinedButton(
+                onClick = {
+                    workspaceBundlePicker.launch(arrayOf("application/zip", "*/*"))
+                },
+                enabled = false,
+                modifier = Modifier.weight(1f),
+            ) {
+                Text("Impor workspace")
+            }
+        }
+        workspaceBundleMessage?.let { message ->
+            Spacer(modifier = Modifier.height(8.dp))
+            Text(message, style = MaterialTheme.typography.bodySmall)
+        }
+        Text(
+            "Ekspor/impor bundle belum tersedia: perlindungan workspace dan metadata masih perlu diperbaiki dan diuji.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.error,
+        )
+
         Spacer(modifier = Modifier.height(20.dp))
 
         // ── Langkah 3: Repack ──
@@ -385,35 +383,26 @@ fun FilesystemScreen(
         )
         Spacer(modifier = Modifier.height(10.dp))
         Text(
-            "JANGAN FLASH: metadata SELinux/xattr belum diverifikasi; AVB/vbmeta tidak dipertahankan, ditandatangani, atau diverifikasi. Format hasil dapat berbeda dari image asal.",
+            "JANGAN FLASH: metadata SELinux/xattr belum diverifikasi; AVB/vbmeta tidak dipertahankan, ditandatangani, atau diverifikasi.",
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.error,
         )
         Spacer(modifier = Modifier.height(10.dp))
-
-        RepackSourceCard(
-            selectedPath = repackSourcePath,
-            defaultHint = "Hasil ekstraksi internal (default)",
-            onBrowse = {
-                repackBrowseDir = repackSourcePath?.let { File(it) } ?: afftService.getFilesystemContentsDir()
-                showRepackSourceBrowser = true
-            },
-            onPickSystemFolder = { folderPicker.launch(null) },
-            onClear = {
-                repackSourcePath = null
-                selectedDir = null
-            },
+        Text(
+            "Repack hanya menerima folder ekstraksi internal yang memiliki manifest. Impor kembali folder yang diedit di luar aplikasi belum didukung.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
-
+        Text(
+            "Repack EXT4 memerlukan fs_config yang sesuai; metadata direktori root diatur ulang. Repack F2FS belum didukung.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
         Spacer(modifier = Modifier.height(10.dp))
 
-        // Preview folder sumber (kustom atau dari hasil extract)
+        // Preview folder sumber dari hasil ekstraksi.
         val previewDir: File? =
-            repackSourcePath?.let { File(it) }
-                ?: selectedDir?.let { name ->
-                    val internal = File(afftService.getFilesystemContentsDir(), name)
-                    if (internal.exists()) internal else File(File(afftService.getTempDir(), "contents"), name)
-                }
+            selectedDir?.let { name -> File(afftService.getFilesystemContentsDir(), name) }
         val previewFiles =
             remember(previewDir) {
                 if (previewDir != null && previewDir.exists()) {
@@ -431,8 +420,7 @@ fun FilesystemScreen(
                 }
             }
 
-        if (repackSourcePath == null && availableDirs.isNotEmpty()) {
-            // Dropdown direktori hasil extract (hanya jika tanpa folder kustom)
+        if (availableDirs.isNotEmpty()) {
             ExposedDropdownMenuBox(
                 expanded = expanded,
                 onExpandedChange = { expanded = !expanded },
@@ -463,9 +451,9 @@ fun FilesystemScreen(
                 }
             }
             Spacer(modifier = Modifier.height(8.dp))
-        } else if (repackSourcePath == null && availableDirs.isEmpty()) {
+        } else {
             Text(
-                "Belum ada konten untuk direpack. Extract filesystem terlebih dahulu, atau pilih folder sumber kustom di atas.",
+                "Belum ada konten untuk direpack. Extract filesystem terlebih dahulu.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -516,15 +504,11 @@ fun FilesystemScreen(
 
         Button(
             onClick = {
-                val dirName =
-                    repackSourcePath?.let { File(it).name }
-                        ?: selectedDir
-                        ?: return@Button
-                val source = repackSourcePath
+                val dirName = selectedDir ?: return@Button
                 scope.launch {
                     val t0 = System.currentTimeMillis()
                     val result =
-                        afftService.repackFilesystem(dirName, customSourceDir = source)
+                        afftService.repackFilesystem(dirName)
                     repackResultMessage = result.message
                     workspace.recordOperation(
                         title = "Repack Filesystem",
@@ -537,12 +521,12 @@ fun FilesystemScreen(
                     )
                 }
             },
-            enabled = (selectedDir != null || repackSourcePath != null) && !isRunning,
+            enabled = selectedDir != null && !isRunning,
             modifier = Modifier.fillMaxWidth(),
         ) {
             Icon(painterResource(R.drawable.ic_arrow_forward), null, tint = LocalIconTint.current)
             Spacer(modifier = Modifier.width(8.dp))
-            Text("Repack Diagnostik ${repackSourcePath?.let { File(it).name } ?: selectedDir ?: "Filesystem"}")
+            Text("Repack Diagnostik ${selectedDir ?: "Filesystem"}")
         }
 
         repackResultMessage?.let { message ->
