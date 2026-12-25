@@ -13,6 +13,14 @@
   first launch and applies immediately without restarting the app.
 - AFFT Manager opens the internal filesystem workspace and edits supported
   UTF-8 text files (up to 1 MiB) with conflict checks and atomic replacement.
+  The editor supports text search and displays whether changes are unsaved.
+- Experimental replacement of existing regular filesystem workspace files
+  through the document picker, with a private per-file backup before
+  replacement or text save and recovery of the latest contents. Deletions,
+  moves and renames are not backed up; full metadata preservation and
+  on-device behavior remain unverified.
+- File properties show available workspace attributes without treating them
+  as verified firmware metadata.
 - Repeated filesystem and payload extractions use separate output folders.
   Symlink-safe deletion and storage-capability checks protect earlier data.
 - Filesystem exports are copies and reject incomplete metadata or unsupported
@@ -48,6 +56,12 @@
   and payload extraction checks were updated.
 
 ### Not yet complete / warnings
+- AFFT Manager follow-up remains unfinished: backups and recovery for deleted,
+  moved or renamed files and folders; a workspace change inventory; richer
+  metadata/symlink management and pre-repack checks; and support for other
+  firmware workspaces. Older workspaces must be shown as having an unknown
+  baseline until the user explicitly sets the current state as a baseline.
+  A binary/hex editor is not implemented.
 - **Do not flash diagnostic filesystem or vbmeta images.** Complete SELinux,
   xattr, capabilities and hardlink preservation and verification are not
   available. Matching the recorded filesystem format does not establish

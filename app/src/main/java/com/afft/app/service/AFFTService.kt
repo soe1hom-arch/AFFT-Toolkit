@@ -87,7 +87,18 @@ class AFFTService(
             filesystemWorkspaceDir = ::getFilesystemWorkspaceDir,
         )
 
-    private val workspaceTextEditor = WorkspaceTextEditor(::getFilesystemWorkspaceDir)
+    private val workspaceFileReplacement =
+        WorkspaceFileReplacement(::getFilesystemContentsDir) { File(context.filesDir, "afft_file_backups") }
+    private val workspaceTextEditor =
+        WorkspaceTextEditor(
+            beforeSave = { file, checkCancelled ->
+                val root = getFilesystemContentsDir().absoluteFile.toPath().normalize()
+                if (file.absoluteFile.toPath().normalize().startsWith(root)) {
+                    workspaceFileReplacement.backup(file, checkCancelled)
+                }
+            },
+            workspaceRoot = ::getFilesystemWorkspaceDir,
+        )
 
     private val _isRunning = MutableStateFlow(false)
     val isRunning: StateFlow<Boolean> = _isRunning.asStateFlow()
@@ -292,8 +303,63 @@ class AFFTService(
     suspend fun openWorkspaceText(file: File): Result<WorkspaceTextDocument> =
         workspaceTextEditor.open(file)
 
+    internal suspend fun inspectWorkspaceFile(file: File): Result<WorkspaceFileMetadata> =
+        withContext(Dispatchers.IO) {
+            try {
+                Result.success(WorkspaceFileMetadataReader.read(getFilesystemContentsDir(), file))
+            } catch (e: IOException) {
+                Result.failure(e)
+            } catch (e: SecurityException) {
+                Result.failure(e)
+            } catch (e: UnsupportedOperationException) {
+                Result.failure(e)
+            }
+        }
+
     suspend fun saveWorkspaceText(document: WorkspaceTextDocument, text: String): Result<Unit> =
         workspaceTextEditor.save(document, text)
+
+    suspend fun replaceWorkspaceFile(file: File, uri: Uri): Result<Unit> =
+        workspaceFileOperation("Mengganti file workspace") {
+            val input = context.contentResolver.openInputStream(uri)
+                ?: throw IOException("File pengganti tidak dapat dibuka")
+            input.use { stream ->
+                val job = coroutineContext
+                workspaceFileReplacement.replace(file, stream) { job.ensureActive() }
+            }
+        }
+
+    suspend fun restoreWorkspaceFile(file: File): Result<Unit> =
+        workspaceFileOperation("Memulihkan backup file") {
+            val job = coroutineContext
+            workspaceFileReplacement.restoreLatest(file) { job.ensureActive() }
+        }
+
+    private suspend fun workspaceFileOperation(title: String, operation: suspend () -> Unit): Result<Unit> =
+        withContext(Dispatchers.IO) {
+            if (!beginOperation(title, "$title...")) {
+                return@withContext Result.failure(IOException("Operasi lain masih berjalan"))
+            }
+            try {
+                operation()
+                updateProgress("$title selesai")
+                Result.success(Unit)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: IOException) {
+                failResult(title, e.message ?: "Operasi gagal")
+                Result.failure(e)
+            } catch (e: SecurityException) {
+                failResult(title, e.message ?: "Akses ditolak")
+                Result.failure(e)
+            } catch (e: UnsupportedOperationException) {
+                failResult(title, e.message ?: "Operasi tidak didukung filesystem")
+                Result.failure(e)
+            } finally {
+                _isRunning.value = false
+                flushLogs()
+            }
+        }
 
     suspend fun moveFileTo(
         src: File,

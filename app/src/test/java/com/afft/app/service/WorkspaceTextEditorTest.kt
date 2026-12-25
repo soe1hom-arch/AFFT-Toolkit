@@ -107,4 +107,28 @@ class WorkspaceTextEditorTest {
         assertTrue(editor.open(hardLink).isFailure)
         assertEquals("keep", target.readText())
     }
+
+    @Test
+    fun savesBackupBeforeEditingAndRefusesSaveWhenBackupFails() = runBlocking {
+        val workspace = temporary.newFolder("filesystem")
+        val backups = temporary.newFolder("backups")
+        val file = File(workspace, "build.prop").apply { writeText("old") }
+        val manager = WorkspaceFileReplacement({ workspace }, { backups })
+        val editor = WorkspaceTextEditor(
+            beforeSave = { source, check -> manager.backup(source, check) },
+            workspaceRoot = { workspace },
+        )
+        val document = editor.open(file).getOrThrow()
+        assertTrue(editor.save(document, "new").isSuccess)
+        manager.restoreLatest(file)
+        assertEquals("old", file.readText())
+
+        val failingEditor = WorkspaceTextEditor(
+            beforeSave = { _, _ -> throw java.io.IOException("backup failed") },
+            workspaceRoot = { workspace },
+        )
+        val reopened = failingEditor.open(file).getOrThrow()
+        assertTrue(failingEditor.save(reopened, "should not save").isFailure)
+        assertEquals("old", file.readText())
+    }
 }

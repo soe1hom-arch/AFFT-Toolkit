@@ -17,6 +17,7 @@
 package com.afft.app.service
 
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
@@ -46,7 +47,10 @@ class WorkspaceTextDocument internal constructor(
     internal val hadBom: Boolean,
 )
 
-class WorkspaceTextEditor(private val workspaceRoot: () -> File) {
+class WorkspaceTextEditor(
+    private val beforeSave: (File, () -> Unit) -> Unit = { _, _ -> },
+    private val workspaceRoot: () -> File,
+) {
     companion object {
         const val MAX_FILE_SIZE = 1024 * 1024
         private val BOM = byteArrayOf(0xef.toByte(), 0xbb.toByte(), 0xbf.toByte())
@@ -138,6 +142,16 @@ class WorkspaceTextEditor(private val workspaceRoot: () -> File) {
                     ) {
                         throw IOException("Metadata file berubah sejak dibuka untuk penyimpanan")
                     }
+                    val job = coroutineContext
+                    beforeSave(document.file) { job.ensureActive() }
+                    verifyUnchanged(checkedFile(document.file), document)
+                    val afterBackup = posixAttributes(path)
+                    if (sourcePosix.permissions() != afterBackup.permissions() ||
+                        sourcePosix.owner() != afterBackup.owner() ||
+                        sourcePosix.group() != afterBackup.group() ||
+                        sourceMode != unixMode(path)
+                    ) throw IOException("Metadata file berubah sebelum penyimpanan")
+                    verifyUserAttributes(path, temporary)
                     coroutineContext.ensureActive()
                     try {
                         Files.move(
@@ -153,7 +167,7 @@ class WorkspaceTextEditor(private val workspaceRoot: () -> File) {
                     Files.deleteIfExists(temporary)
                 }
                 Unit
-            }
+            }.onFailure { if (it is CancellationException) throw it }
         }
 
     private fun checkedFile(file: File): Path {

@@ -51,9 +51,27 @@ filesystem extraction uses a new folder, so repeated extractions do not replace
 earlier edits.
 
 AFFT Manager can edit UTF-8 files up to 1 MiB, including `build.prop`, scripts,
-XML and configuration files. Saving checks for conflicting changes and uses
+XML and configuration files. The editor supports case-insensitive search
+and indicates unsaved changes. Saving checks for conflicting changes and uses
 an atomic replacement. Symbolic links, hard-linked files, binary files and
 files outside the internal filesystem workspace cannot be edited this way.
+
+For an existing regular file under `Filesystem`, long-press it and choose
+**Ganti file** to select a replacement through Android's document picker.
+The app backs up its previous contents before replacing it atomically; the
+most recent backup can be restored by selecting the file and choosing
+**Pulihkan backup**. Text saves under `Filesystem` also create a backup.
+Backups are private to the app, consume storage, and are lost on uninstall.
+Restore currently requires the file still to exist and restores contents using
+the current file's host attributes; deletion, rename, and move are not backed
+up by this feature. Backups do not establish preservation of the firmware's
+original metadata or make repacks flash-ready. These additions need Android
+device testing.
+
+File properties can display the current workspace's mode, UID, GID, link count,
+symlink target and available user attributes. These are host workspace values,
+not proof of the original firmware's permissions, SELinux labels or
+capabilities.
 
 Exports to `Download/AFFT` are copies. AFFT checks available space and the
 destination's ability to preserve required timestamps, POSIX permissions and

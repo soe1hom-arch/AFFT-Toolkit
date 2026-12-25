@@ -21,6 +21,7 @@ import com.afft.app.ui.theme.LocalFontFamily
 import com.afft.app.ui.theme.LocalIconTint
 
 import android.widget.Toast
+import android.net.Uri
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -38,9 +39,13 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -52,6 +57,8 @@ import androidx.lifecycle.ViewModelStoreOwner
 import com.afft.app.R
 import com.afft.app.service.AFFTService
 import com.afft.app.service.WorkspaceTextDocument
+import com.afft.app.service.WorkspaceTextSearch
+import com.afft.app.service.WorkspaceFileMetadata
 import com.afft.app.ui.components.AppDialog
 import com.afft.app.ui.components.DialogOptionCard
 import com.afft.app.util.formatFileSize
@@ -61,6 +68,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.SupervisorJob
 import java.io.File
+import java.nio.file.Files
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -107,6 +115,10 @@ fun FileManagerScreen(
     var listLoading by remember { mutableStateOf(false) }
     var refreshVersion by remember { mutableIntStateOf(0) }
     var editorOpenError by remember { mutableStateOf<String?>(null) }
+    var replacementPath by rememberSaveable { mutableStateOf<String?>(null) }
+    var replacementUri by rememberSaveable { mutableStateOf<String?>(null) }
+    var restorePath by rememberSaveable { mutableStateOf<String?>(null) }
+    var replacementError by remember { mutableStateOf<String?>(null) }
 
     val inputDir = afftService.getInputDir()
     val downloadDir = afftService.getExportDir()
@@ -176,6 +188,11 @@ fun FileManagerScreen(
                     }
                 }
             }
+        }
+
+    val replacementPicker =
+        rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+            if (uri == null) replacementPath = null else replacementUri = uri.toString()
         }
 
     fun toggleSelectFile(file: File) {
@@ -575,6 +592,17 @@ fun FileManagerScreen(
                                     Spacer(Modifier.width(6.dp))
                                     Text("Edit teks")
                                 }
+                                FilledTonalButton(
+                                    onClick = {
+                                        replacementPath = selectedFiles.first().absolutePath
+                                        replacementPicker.launch(arrayOf("*/*"))
+                                    },
+                                    enabled = !operationInProgress && !isRunning,
+                                ) { Text("Ganti file") }
+                                FilledTonalButton(
+                                    onClick = { restorePath = selectedFiles.first().absolutePath },
+                                    enabled = !operationInProgress && !isRunning,
+                                ) { Text("Pulihkan backup") }
                             }
                             FilledTonalButton(
                                 onClick = {
@@ -653,6 +681,68 @@ fun FileManagerScreen(
             title = { Text("Tidak dapat membuka file") },
             text = { Text(message) },
             confirmButton = { TextButton(onClick = { editorOpenError = null }) { Text("Tutup") } },
+        )
+    }
+
+    if (replacementPath != null && replacementUri != null) {
+        AlertDialog(
+            onDismissRequest = { replacementPath = null; replacementUri = null },
+            title = { Text("Ganti file workspace?") },
+            text = {
+                Text("Eksperimental dan belum diuji di perangkat Android. File ${File(replacementPath.orEmpty()).name} akan diganti; salinan file lama disimpan di penyimpanan privat aplikasi. Metadata firmware dan kompatibilitas belum diverifikasi.")
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    val target = File(replacementPath ?: return@TextButton)
+                    val uri = Uri.parse(replacementUri ?: return@TextButton)
+                    replacementPath = null
+                    replacementUri = null
+                    scope.launch {
+                        operationInProgress = true
+                        val result = afftService.replaceWorkspaceFile(target, uri)
+                        operationInProgress = false
+                        result.onSuccess { toastMessage = "File diganti; backup disimpan" }
+                            .onFailure { replacementError = "Penggantian gagal: ${it.message}" }
+                        currentDir?.let { refreshFiles(it) }
+                    }
+                }) { Text("Ganti") }
+            },
+            dismissButton = {
+                TextButton(onClick = { replacementPath = null; replacementUri = null }) { Text("Batal") }
+            },
+        )
+    }
+
+    restorePath?.let { path ->
+        AlertDialog(
+            onDismissRequest = { restorePath = null },
+            title = { Text("Pulihkan backup terakhir?") },
+            text = {
+                Text("Isi ${File(path).name} akan diganti dengan backup terakhir. Isi saat ini dicadangkan terlebih dahulu; atribut file saat ini dipakai. Metadata firmware tetap perlu ditinjau.")
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    restorePath = null
+                    scope.launch {
+                        operationInProgress = true
+                        val result = afftService.restoreWorkspaceFile(File(path))
+                        operationInProgress = false
+                        result.onSuccess { toastMessage = "Backup dipulihkan" }
+                            .onFailure { replacementError = "Pemulihan gagal: ${it.message}" }
+                        currentDir?.let { refreshFiles(it) }
+                    }
+                }) { Text("Pulihkan") }
+            },
+            dismissButton = { TextButton(onClick = { restorePath = null }) { Text("Batal") } },
+        )
+    }
+
+    replacementError?.let { message ->
+        AlertDialog(
+            onDismissRequest = { replacementError = null },
+            title = { Text("Operasi file gagal") },
+            text = { Text(message) },
+            confirmButton = { TextButton(onClick = { replacementError = null }) { Text("Tutup") } },
         )
     }
 
@@ -955,9 +1045,23 @@ fun FileManagerScreen(
     // Properties dialog
     if (showPropertiesDialog && showPropertiesFor != null) {
         val target = showPropertiesFor ?: File("")
+        val metadataRoot = afftService.getFilesystemContentsDir().absoluteFile.toPath().normalize()
+        val isWorkspaceFile = target.absoluteFile.toPath().normalize().startsWith(metadataRoot) &&
+            target.absoluteFile.toPath().normalize() != metadataRoot
+        var metadata by remember(target) { mutableStateOf<WorkspaceFileMetadata?>(null) }
+        var metadataError by remember(target) { mutableStateOf<String?>(null) }
+        LaunchedEffect(target) {
+            if (isWorkspaceFile) {
+                afftService.inspectWorkspaceFile(target)
+                    .onSuccess { metadata = it }
+                    .onFailure { metadataError = it.message ?: "Tidak tersedia" }
+            }
+        }
         val totalSize =
             remember(target) {
-                if (target.isDirectory) {
+                if (Files.isSymbolicLink(target.toPath())) {
+                    null
+                } else if (target.isDirectory) {
                     try {
                         target.walkTopDown().filter { it.isFile }.sumOf { it.length() }
                     } catch (_: Exception) {
@@ -975,13 +1079,37 @@ fun FileManagerScreen(
             content = {
                 Column {
                     DetailRow("Nama", target.name)
-                    DetailRow("Jenis", if (target.isDirectory) "Folder" else "File")
-                    DetailRow("Ukuran", formatFileSize(totalSize))
+                    DetailRow("Jenis", if (Files.isSymbolicLink(target.toPath())) "Symlink" else if (target.isDirectory) "Folder" else "File")
+                    DetailRow("Ukuran", totalSize?.let { formatFileSize(it) } ?: "Tidak tersedia")
                     DetailRow("Lokasi", target.parent ?: target.absolutePath)
                     DetailRow(
                         "Diubah",
                         SimpleDateFormat("dd MMM yyyy HH:mm", Locale.getDefault()).format(Date(target.lastModified())),
                     )
+                    metadata?.let {
+                        Spacer(Modifier.height(8.dp))
+                        Text(
+                            "Atribut workspace saat ini, bukan bukti metadata firmware asli:",
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                        DetailRow("Mode workspace", it.mode)
+                        DetailRow("UID / GID workspace", "${it.uid} / ${it.gid}")
+                        DetailRow("Jumlah link", it.linkCount.toString())
+                        it.symlinkTarget?.let { link -> DetailRow("Target symlink", link) }
+                        DetailRow(
+                            "Atribut user.*",
+                            it.userAttributes?.joinToString(", ")?.ifEmpty { "Tidak ada yang terdeteksi" }
+                                ?: "Tidak tersedia",
+                        )
+                        Text(
+                            "SELinux, capability, dan metadata firmware belum diverifikasi.",
+                            color = MaterialTheme.colorScheme.error,
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                    }
+                    metadataError?.let {
+                        Text("Atribut workspace tidak dapat dibaca: $it", color = MaterialTheme.colorScheme.error)
+                    }
                 }
             },
             footer = {
@@ -1028,6 +1156,10 @@ private fun WorkspaceTextEditorDialog(
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
     val text = editorState.text
+    var editorValue by remember(document) { mutableStateOf(TextFieldValue(text)) }
+    var search by remember(document) { mutableStateOf("") }
+    var searchError by remember(document) { mutableStateOf(false) }
+    val editorFocusRequester = remember(document) { FocusRequester() }
     var error by remember(document) { mutableStateOf<String?>(null) }
     var saving by remember { mutableStateOf(false) }
     var confirmDiscard by remember { mutableStateOf(false) }
@@ -1035,6 +1167,18 @@ private fun WorkspaceTextEditorDialog(
     fun requestClose() {
         if (saving) return
         if (text != document.text) confirmDiscard = true else onDismiss()
+    }
+
+    fun findMatch(backwards: Boolean) {
+        val start =
+            if (backwards) editorValue.selection.min - 1
+            else editorValue.selection.max
+        val index = WorkspaceTextSearch.find(editorValue.text, search, start, backwards)
+        searchError = index < 0
+        if (index >= 0) {
+            editorValue = editorValue.copy(selection = TextRange(index, index + search.length))
+            editorFocusRequester.requestFocus()
+        }
     }
 
     Dialog(
@@ -1056,9 +1200,32 @@ private fun WorkspaceTextEditorDialog(
                 )
                 Spacer(Modifier.height(8.dp))
                 OutlinedTextField(
-                    value = text,
-                    onValueChange = { editorState.text = it },
-                    modifier = Modifier.fillMaxWidth().weight(1f),
+                    value = search,
+                    onValueChange = { search = it; searchError = false },
+                    label = { Text("Cari dalam file") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                    enabled = !saving,
+                )
+                Row(horizontalArrangement = Arrangement.End, modifier = Modifier.fillMaxWidth()) {
+                    TextButton(onClick = { findMatch(true) }, enabled = search.isNotEmpty() && !saving) { Text("Sebelumnya") }
+                    TextButton(onClick = { findMatch(false) }, enabled = search.isNotEmpty() && !saving) { Text("Berikutnya") }
+                }
+                if (searchError) {
+                    Text("Teks tidak ditemukan", color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+                }
+                Text(
+                    if (text == document.text) "Tidak ada perubahan" else "Perubahan belum disimpan",
+                    style = MaterialTheme.typography.bodySmall,
+                )
+                OutlinedTextField(
+                    value = editorValue,
+                    onValueChange = {
+                        editorValue = it
+                        editorState.text = it.text
+                        searchError = false
+                    },
+                    modifier = Modifier.fillMaxWidth().weight(1f).focusRequester(editorFocusRequester),
                     enabled = !saving,
                     textStyle = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
                 )
